@@ -1,7 +1,8 @@
 # tutti-midi-effects
 
+[![CI](https://github.com/tutti-audio/tutti-midi-effects/actions/workflows/ci.yml/badge.svg)](https://github.com/tutti-audio/tutti-midi-effects/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
-[![rust 1.100+](https://img.shields.io/badge/rust-1.100%2B-orange.svg)](https://github.com/tutti-audio/tutti-nodes/blob/main/Cargo.toml)
+[![rust 1.100+](https://img.shields.io/badge/rust-1.100%2B-orange.svg)](https://github.com/tutti-audio/tutti-midi-effects/blob/main/Cargo.toml)
 
 MIDI effects without an audio graph: give them packets, read the packets that come out.
 
@@ -16,7 +17,7 @@ For the same effects as nodes of a graph, see [`tutti-nodes-midi`](https://githu
 
 ```toml
 [dependencies]
-tutti-midi-effects = { git = "https://github.com/tutti-audio/tutti-nodes" }
+tutti-midi-effects = { git = "https://github.com/tutti-audio/tutti-midi-effects" }
 ```
 
 A transposer moves a Note On up seven semitones:
@@ -38,12 +39,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The [documentation of the crate](https://github.com/tutti-audio/tutti-nodes/blob/main/crates/tutti-midi-effects/src/lib.rs) says which effect to use for what. Build it with `cargo doc --open -p tutti-midi-effects`.
+The [documentation of the crate](https://github.com/tutti-audio/tutti-midi-effects/blob/main/src/lib.rs) says which effect to use for what. Build it with `cargo doc --open`.
 
 The `serde` feature saves the settings of the effects and of a MIDI clip. The crate is `no_std` with `alloc`, and needs Rust 1.100 or later; that minimum is raised only in a minor release.
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](https://github.com/tutti-audio/tutti-nodes/blob/main/LICENSE-APACHE) or [MIT license](https://github.com/tutti-audio/tutti-nodes/blob/main/LICENSE-MIT) at your option.
+Licensed under either of [Apache License, Version 2.0](https://github.com/tutti-audio/tutti-midi-effects/blob/main/LICENSE-APACHE) or [MIT license](https://github.com/tutti-audio/tutti-midi-effects/blob/main/LICENSE-MIT) at your option.
 
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in these crates by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this crate by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

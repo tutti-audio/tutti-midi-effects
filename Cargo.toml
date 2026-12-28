@@ -1,20 +1,35 @@
 [package]
 name = "tutti-midi-effects"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
+version = "0.1.0"
+edition = "2024"
+# Equals the pinned development toolchain in `rust-toolchain.toml`.
+rust-version = "1.100"
 description = "MIDI effects without an audio graph: give them packets, read the packets that come out"
-license.workspace = true
-repository.workspace = true
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/tutti-audio/tutti-midi-effects"
 readme = "README.md"
+include = ["/src/", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 keywords = ["midi", "midi2", "effects", "transpose", "ump"]
 categories = ["multimedia::audio", "no-std"]
-exclude.workspace = true
 
-[lints]
-workspace = true
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+
+# `cfg(docsrs)` (docs.rs) is set from outside the build.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)'] }
+missing_docs = "warn"
+missing_debug_implementations = "deny"
+unreachable_pub = "deny"
+
+[lints.clippy]
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+debug_assert_with_mut_call = "warn"
 
 [features]
+default = []
 # `Serialize` and `Deserialize` of the settings of the effects, and of the settings of other crates
 # that the effects take. It enables no `std`.
 # It turns on that of each crate re-exported here.
@@ -30,31 +45,32 @@ serde = [
 ]
 
 [dependencies]
-tutti-ump = { workspace = true }
-# The receiver of the keys and pedals (`receiver`).
-tutti-midi-receiver = { workspace = true }
-tutti-midi1 = { workspace = true, features = ["receiver"] }
-tutti-midi-set = { workspace = true }
-tutti-units = { workspace = true }
-# The General MIDI 2 MPE receiver whose chase the clip player sends, and the Universal messages it reads.
-# The timelines of the clips the clip player plays.
-tutti-midi-file = { workspace = true }
-tutti-general-midi = { workspace = true, features = ["mpe"] }
-tutti-universal-sysex = { workspace = true }
+# The sibling repositories are git dependencies, pinned by revision, until they are on crates.io.
+# Every repository of a build takes the same revision of each, or the types do not unify.
+tutti-units = { git = "https://github.com/tutti-audio/tutti-units", rev = "d757fbc54ab9a88609597d8fbdbe2e471e058f75", version = "0.1.0", default-features = false }
 # The transport a step clock and a delay read: plain values, with no graph and no clock of its own.
-tutti-timeline = { workspace = true }
-
-serde = { workspace = true, optional = true }
+tutti-timeline = { git = "https://github.com/tutti-audio/tutti-timeline", rev = "d4fe63f6929d67920bf324b995c8af8d53ef74e7", version = "0.1.0" }
+# The packets every effect takes and gives.
+tutti-ump = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "4380a8b183c13fbd3bd3786b15c89ece49d892a5", version = "0.1.0", default-features = false }
+# The receiver of the keys and pedals (`receiver`).
+tutti-midi1 = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "4380a8b183c13fbd3bd3786b15c89ece49d892a5", version = "0.1.0", default-features = false, features = ["receiver"] }
+tutti-midi-receiver = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "4380a8b183c13fbd3bd3786b15c89ece49d892a5", version = "0.1.0" }
+tutti-midi-set = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "4380a8b183c13fbd3bd3786b15c89ece49d892a5", version = "0.1.0" }
+# The MIDI Clip Files a clip is read from and written to.
+tutti-midi-file = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "4380a8b183c13fbd3bd3786b15c89ece49d892a5", version = "0.1.0" }
+# The General MIDI 2 MPE receiver whose chase the clip player sends, and the Universal messages it reads.
+tutti-general-midi = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "4380a8b183c13fbd3bd3786b15c89ece49d892a5", version = "0.1.0", features = ["mpe"] }
+tutti-universal-sysex = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "4380a8b183c13fbd3bd3786b15c89ece49d892a5", version = "0.1.0" }
+serde = { version = "1.0.230", optional = true, default-features = false, features = ["derive", "alloc"] }
 
 [dev-dependencies]
+# The tempo and meter maps the transports of the tests are built from.
+tutti-tempo = { git = "https://github.com/tutti-audio/tutti-units", rev = "d757fbc54ab9a88609597d8fbdbe2e471e058f75", version = "0.1.0" }
+tutti-music = { git = "https://github.com/tutti-audio/tutti-units", rev = "d757fbc54ab9a88609597d8fbdbe2e471e058f75", version = "0.1.0" }
 # The `serde` feature's tests.
-serde_json.workspace = true
-assert_no_alloc = { workspace = true }
-criterion = { workspace = true }
-# The tempo maps the transports of the tests are built from.
-tutti-tempo = { workspace = true }
-# The meter maps of the transports of the tests.
-tutti-music = { workspace = true }
+serde_json = "1.0.100"
+assert_no_alloc = { version = "1.1.2", default-features = false }
+criterion = "0.8.2"
 
 [[test]]
 name = "effects"
@@ -63,6 +79,12 @@ path = "tests/effects/main.rs"
 [[bench]]
 name = "chase"
 harness = false
+
+# The random tests of the clip player take too long unoptimized. A backtrace needs the lines alone:
+# `CARGO_PROFILE_TEST_DEBUG=full` builds the full debug information for a debugger.
+[profile.test]
+opt-level = 1
+debug = "line-tables-only"
 
 [package.metadata.docs.rs]
 all-features = true
