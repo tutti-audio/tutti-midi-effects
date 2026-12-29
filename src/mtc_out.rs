@@ -2,7 +2,7 @@
 
 use core::ops::Range;
 
-use tutti_timeline::{Locates, Playback, RunCursor, Transport};
+use tutti_timeline::{LocateId, Playback, RunCursor, Transport};
 use tutti_ump::{Group, Ump};
 use tutti_units::{Frame, Samples, Seconds};
 use tutti_universal_sysex::mtc::{Generator, TimeCode};
@@ -112,8 +112,8 @@ pub struct MtcOut {
     generator: Generator,
     /// Where the transport jumps, span after span.
     jumps: RunCursor,
-    /// The count of locates of the transport last processed.
-    locates: Option<Locates>,
+    /// The id of the last move of the transport last processed.
+    locate_id: Option<LocateId>,
 }
 
 impl MtcOut {
@@ -126,7 +126,7 @@ impl MtcOut {
         Self {
             generator: Generator::new(group, origin),
             jumps: RunCursor::default(),
-            locates: None,
+            locate_id: None,
         }
     }
 
@@ -263,7 +263,7 @@ impl MtcOut {
     /// assert_eq!(sent, 0); // nothing was running
     /// ```
     pub fn halt(&mut self, at: Frame, mut emit: impl FnMut(Frame, Ump) -> bool) {
-        self.locates = None;
+        self.locate_id = None;
         self.generator.halt();
         self.send(|_| at, &mut emit);
     }
@@ -280,11 +280,11 @@ impl MtcOut {
         span: Range<Frame>,
         mut emit: impl FnMut(Frame, Ump) -> bool,
     ) {
-        let locates = transport.locates();
+        let locate_id = transport.locate_id();
         let located = self
-            .locates
-            .replace(locates)
-            .is_some_and(|seen| seen != locates);
+            .locate_id
+            .replace(locate_id)
+            .is_some_and(|seen| seen != locate_id);
         match transport.playback() {
             Playback::Stopped { beat } => {
                 let at = transport.tempo_map().seconds_at(beat);
