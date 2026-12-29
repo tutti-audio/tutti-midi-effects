@@ -936,12 +936,66 @@ fn a_message_moved_because_it_came_late_is_counted() {
     // What the recorder never records loses nothing by its time.
     recorder.receive(KEYBOARD, frame(900), clock);
     recorder.release_all(PADS, frame(900));
-    assert_eq!(recorder.losses().late, 1);
-    assert_eq!(recorder.losses().lost, 0);
 
     recorder.advance(frame(2000));
+    assert_eq!(recorder.losses().late, 1);
+    assert_eq!(recorder.losses().lost, 0);
     assert!(
         clip(&recorder).contains(&(2.0, off(60))),
         "moved to frame 1000"
     );
+}
+
+/// `late` counts messages, not their packets, and only those that the recorder records or acts
+/// on.
+#[test]
+fn a_late_message_of_many_packets_is_counted_once() {
+    let packet = |words: [u32; 2]| Ump::masked([words[0], words[1], 0, 0]);
+    // System Exclusive of one, three and no more packets, MIDI-CI in one and in two, and a whole
+    // Mixed Data Set packet.
+    let whole = [packet([0x3002_7D01, 0])];
+    let long = [
+        packet([0x3016_7D01, 0x0203_0405]),
+        packet([0x3026_0607, 0x0809_0A0B]),
+        packet([0x3032_0C0D, 0]),
+    ];
+    let ci = [packet([0x3006_7E7F, 0x0D70_0102])];
+    let long_ci = [packet([0x3016_7E7F, 0x0D70_0102]), packet([0x3032_0304, 0])];
+    let mixed = [packet([0x5080_0000, 0])];
+    // How many of each message's packets are given in time, ahead of the late ones.
+    for (packets, in_time, late) in [
+        (&whole[..], 0, 1),
+        (&long[..], 0, 1),
+        (&long[..], 2, 1),
+        (&long[..], 3, 0),
+        (&ci[..], 0, 0),
+        (&long_ci[..], 0, 0),
+        (&mixed[..], 0, 0),
+    ] {
+        let mut recorder = ClipRecorder::new(Beat::ZERO.., &InputState::new()).unwrap();
+        recorder.follow(
+            &transport()
+                .with_playback(Playback::Playing {
+                    since: frame(0),
+                    from: Beat::ZERO,
+                })
+                .unwrap(),
+            frame(0)..frame(4000),
+        );
+        recorder.advance(frame(1000));
+        for &packet in &packets[..in_time] {
+            recorder.receive(KEYBOARD, frame(1000), packet);
+        }
+        recorder.advance(frame(2000));
+        for &packet in &packets[in_time..] {
+            recorder.receive(KEYBOARD, frame(900), packet);
+        }
+        recorder.advance(frame(3000));
+        assert_eq!(
+            recorder.losses().late,
+            late,
+            "{packets:?}, {in_time} in time"
+        );
+        assert_eq!(recorder.losses().lost, 0);
+    }
 }
