@@ -31,12 +31,12 @@ pub struct InputId(pub u32);
 ///
 /// It keeps the last message of each thing that was set, in the order they came, and nothing for
 /// what was never set, so an input that is not used costs next to nothing. Of the steps of a
-/// parameter it keeps what they add up to: the sum of MIDI 2.0's relative controllers, and at
-/// most 127 more Data Increments than Decrements, or the other way; those up to the last Data
-/// Entry LSB are added up apart from those after it. Steps past the end of a parameter's range
-/// are added up as well, so a value that was held at its end can come out lower than on the
-/// instrument, and of the LSBs only the last is kept, so what a step carried into the MSB from an
-/// earlier one is lost. It keeps at most
+/// parameter it keeps what they add up to: the sum of MIDI 2.0's relative controllers, and at most
+/// 127 more Data Increments than Decrements, or the other way; those up to the last Data Entry LSB
+/// are added up apart from those after it. Steps past the end of a parameter's range are added up
+/// as well, so a value that was held at its end can come out lower than on the instrument, and of
+/// the LSBs only the last is kept, so the steps before it can carry into the MSB, or borrow from
+/// it, where they did not on the instrument, and the other way round. It keeps at most
 /// [`CAPACITY`](Self::CAPACITY) keys and pedals, and as many other things; further ones are
 /// [lost](Self::losses). It allocates, so keep it where the messages are received and not on the
 /// audio thread.
