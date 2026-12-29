@@ -139,7 +139,9 @@ use tutti_ump::sender::{Counts, Relay};
 /// play did.
 ///
 /// What a cut chase had changed only on its way goes back too: a Rhythm Channel it had made a
-/// Melody Channel, a parameter it had selected. A message part way sent is finished first.
+/// Melody Channel, a parameter it had selected. A message part way sent is finished first. Where
+/// the output does not take the rest of it, the notes end once it has, also if the song plays again
+/// by then.
 ///
 /// What the output refuses then is sent by later calls while the transport is stopped. A play
 /// before that chases anew.
@@ -411,7 +413,8 @@ impl ClipPlayer {
         match self.place {
             Place::Inside => self.relocate = true,
             Place::Entering { .. } => self.place = Place::Outside,
-            Place::Outside => {}
+            // Nothing more of the clip goes out before its notes have ended.
+            Place::Outside | Place::Releasing => {}
         }
         self.entry_ahead = None;
     }
@@ -466,7 +469,12 @@ impl ClipPlayer {
         }
         if matches!(transport.playback(), Playback::Stopped { .. }) {
             self.seen = Seen::Stopped;
-            self.place = Place::Outside;
+            // A player that was inside the clip has its notes to end. Where a message part way
+            // sent cannot finish in this call, that stays so whatever the transport does next.
+            self.place = match self.place {
+                Place::Inside | Place::Releasing => Place::Releasing,
+                Place::Outside | Place::Entering { .. } => Place::Outside,
+            };
             self.relocate = false;
             self.entry_ahead = None;
             self.wrap_ahead = None;
@@ -474,6 +482,7 @@ impl ClipPlayer {
                 return;
             }
             self.end_notes(start, &mut emit);
+            self.place = Place::Outside;
             self.chase.go_back();
             // The output is brought back to its start, so the record holds again.
             self.left = false;
@@ -490,6 +499,17 @@ impl ClipPlayer {
         }
         self.midi1 = notes.is_midi1();
         let window = Window::new(clip);
+        // The song plays again after a stop that could not end the notes. They end here, before
+        // anything that moves the player looks at where it is.
+        if self.place == Place::Releasing {
+            if !self.leave(start, &mut emit) {
+                return;
+            }
+            // Coming in on this frame is a play from the stop: what the output was sent holds.
+            self.left = window
+                .and_then(|window| window.position_inside(transport, start))
+                .is_none();
+        }
         self.follow(notes, clip, window, transport, start);
         for (nth, run) in self.jumps.runs(transport, span).enumerate() {
             if !self.play_run(
@@ -876,6 +896,8 @@ enum Place {
     Entering { on: Frame, spot: Spot },
     /// The clip plays.
     Inside,
+    /// The song stopped while the clip played, and its notes are still to be ended.
+    Releasing,
 }
 
 /// The beats of the song a clip takes up, and where its content stands in them: on each *pass*, a

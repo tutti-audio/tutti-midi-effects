@@ -114,7 +114,7 @@ pub struct ClipRecorder {
     /// What the inputs have set and hold, up to the last message taken.
     state: InputState,
     /// The messages still to be taken, each on its frame.
-    inputs: VecDeque<(Frame, InputId, Option<Ump>)>,
+    inputs: VecDeque<(Frame, InputId, Option<Ump>, Arrival)>,
     /// The spans followed and not yet passed, each with its transport.
     spans: VecDeque<(Range<Frame>, Transport)>,
     /// The starts and ends of laps still to be taken.
@@ -133,7 +133,19 @@ pub struct ClipRecorder {
     /// How many messages the laps have.
     kept: usize,
     lost: u64,
+    /// How many messages came after an `advance` had passed their frame, of those recorded or
+    /// that changed what the inputs have set or hold.
+    late: u64,
     is_finished: bool,
+}
+
+/// When a message was given, against what had been taken by then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arrival {
+    /// Its frame was still to be taken.
+    InTime,
+    /// An `advance` had passed its frame.
+    Late,
 }
 
 /// One time through the range.
@@ -231,6 +243,7 @@ impl ClipRecorder {
             heard: Frame::ZERO,
             kept: 0,
             lost: 0,
+            late: 0,
             is_finished: false,
         })
     }
@@ -304,7 +317,9 @@ impl ClipRecorder {
     /// ([the frame of a message](Self#the-frame-of-a-message)).
     ///
     /// It takes effect with the [`advance`](Self::advance) that passes `at`. If an `advance` has
-    /// passed `at` already, the message counts as played on the frame that one took up to.
+    /// passed `at` already, the message counts as played on the frame that one took up to. The
+    /// `advance` that then takes it counts it as [late](Self::losses), if it records it or it
+    /// changes what the inputs have set or hold.
     ///
     /// # Examples
     ///
@@ -336,9 +351,14 @@ impl ClipRecorder {
             return;
         }
         // What was before `heard` is taken. A later beat cannot go back to it.
+        let arrival = if at < self.heard {
+            Arrival::Late
+        } else {
+            Arrival::InTime
+        };
         let at = at.max(self.heard);
         let after = self.inputs.partition_point(|&(frame, ..)| frame <= at);
-        self.inputs.insert(after, (at, source, packet));
+        self.inputs.insert(after, (at, source, packet, arrival));
     }
 
     /// Takes all that was before frame `to`: nothing earlier is still to come.
@@ -370,8 +390,8 @@ impl ClipRecorder {
                     self.take_pass(pass);
                 }
                 (_, Some(frame)) if frame < to => {
-                    if let Some((frame, source, packet)) = self.inputs.pop_front() {
-                        self.take_input(source, frame, packet);
+                    if let Some((frame, source, packet, arrival)) = self.inputs.pop_front() {
+                        self.take_input(source, frame, packet, arrival);
                     }
                 }
                 _ => break,
@@ -552,7 +572,7 @@ impl ClipRecorder {
         lap.last = Some(last);
     }
 
-    fn take_input(&mut self, source: InputId, frame: Frame, packet: Option<Ump>) {
+    fn take_input(&mut self, source: InputId, frame: Frame, packet: Option<Ump>, arrival: Arrival) {
         let Some(packet) = packet else {
             self.release(source, frame);
             return;
@@ -560,10 +580,16 @@ impl ClipRecorder {
         match packet.message_type() {
             MessageType::Midi1ChannelVoice | MessageType::Midi2ChannelVoice => {
                 self.take_voice(source, frame, packet);
+                self.count_late(arrival);
             }
             // A System Reset ends the notes and lifts the pedals; it is not recorded.
-            MessageType::System => self.reset(source, frame, packet),
-            MessageType::SysEx7 | MessageType::Data => self.take_data(source, frame, packet),
+            MessageType::System if is_reset(packet) => {
+                self.reset(source, frame, packet);
+                self.count_late(arrival);
+            }
+            MessageType::SysEx7 | MessageType::Data => {
+                self.take_data(source, frame, packet, arrival);
+            }
             _ => {}
         }
     }
@@ -703,7 +729,7 @@ impl ClipRecorder {
     }
 
     /// Takes a packet of System Exclusive: the message is written where it ends.
-    fn take_data(&mut self, source: InputId, frame: Frame, packet: Ump) {
+    fn take_data(&mut self, source: InputId, frame: Frame, packet: Ump, arrival: Arrival) {
         let &[first, second, ..] = packet.words() else {
             return;
         };
@@ -729,6 +755,9 @@ impl ClipRecorder {
                 // A General MIDI System On forgets what was set, and ends the notes.
                 self.reset(source, frame, packet);
                 self.write(frame, packet);
+                if self.recording.is_some() || is_reset(packet) {
+                    self.count_late(arrival);
+                }
             }
             1 => {
                 if self.drop_message(message).is_some() {
@@ -754,8 +783,19 @@ impl ClipRecorder {
                     for part in self.drop_message(message).unwrap_or_default() {
                         self.write(frame, part);
                     }
+                    // The message came when its last packet did.
+                    if self.recording.is_some() {
+                        self.count_late(arrival);
+                    }
                 }
             }
+        }
+    }
+
+    /// Counts a message that was recorded or changed the inputs' state, if it came late.
+    fn count_late(&mut self, arrival: Arrival) {
+        if arrival == Arrival::Late {
+            self.late = self.late.saturating_add(1);
         }
     }
 
@@ -841,7 +881,12 @@ impl ClipRecorder {
         self.is_finished
     }
 
-    /// Returns how many messages were lost: past a capacity, or System Exclusive that never ended.
+    /// Returns how many messages were lost or came late.
+    ///
+    /// A message is *lost* past a capacity, or where it is System Exclusive that never ended. It is
+    /// *late* where [`receive`](Self::receive) got it, or the last of its packets, after an
+    /// [`advance`](Self::advance) had passed its frame: it takes effect later than it was played.
+    /// The `advance` that takes it counts it.
     ///
     /// # Examples
     ///
@@ -856,7 +901,7 @@ impl ClipRecorder {
     /// ```
     #[must_use]
     pub fn losses(&self) -> Losses {
-        Losses::lost(self.lost) + self.state.losses()
+        Losses::lost(self.lost) + Losses::late(self.late) + self.state.losses()
     }
 
     /// The beat a lap ends on, and the messages that would end it now.
