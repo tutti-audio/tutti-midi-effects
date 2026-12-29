@@ -3,6 +3,7 @@
 use core::error::Error;
 use core::fmt;
 
+use tutti_timeline::LoopRegion;
 use tutti_units::{Beat, BeatDuration};
 
 /// Where in the song a MIDI clip is: with its notes, a [`ClipTimeline`](crate::ClipTimeline), what
@@ -17,6 +18,41 @@ use tutti_units::{Beat, BeatDuration};
 ///
 /// A player goes by frames: a clip has the packets from the frame it starts on to the one before the
 /// frame it ends on. So where a clip is split in two, each packet is in one of them.
+///
+/// # Repeating a part of the notes
+///
+/// With a [`content_loop`](Self::content_loop) the notes play from
+/// [`content_start`](Self::content_start) to the loop's end, and from there the loop again and
+/// again until the clip ends. Without a length it repeats without end. What the notes have between
+/// `content_start` and the loop's start plays once, and what they have from the loop's end on never
+/// plays. The song's own loop is another one, and the two do not touch each other.
+///
+/// Each time round sounds as if the song had jumped to the loop's start: the notes that sound end,
+/// and the settings are those the notes have there. A note longer than what is left of the loop is
+/// cut at its end. A packet less than a frame before the loop's end goes out on the frame of the
+/// repeat, ahead of it, so every packet of the loop is sent each time. The one exception is a very
+/// short loop with much to chase ([`ClipPlayer`](crate::ClipPlayer#a-loop-in-the-notes)).
+///
+/// One bar that repeats for eight bars, from beat 16:
+///
+/// ```
+/// use tutti_midi_effects::MidiClipConfig;
+/// use tutti_midi_effects::tutti_timeline::LoopRegion;
+/// use tutti_units::{Beat, BeatDuration};
+///
+/// let bar = LoopRegion::new(Beat::ZERO, Beat::new(4.0)).unwrap();
+/// let clip = MidiClipConfig::new(Beat::new(16.0))
+///     .with_content_loop(bar)
+///     .with_length(BeatDuration::new(32.0));
+/// assert_eq!(clip.check(), Ok(()));
+/// ```
+///
+/// # Changing a clip that plays
+///
+/// A change that leaves the notes at the position where they are sends nothing: another length, a
+/// trim that moves `start` and `content_start` by as much, or a loop's end moved while the position
+/// is before it on the first time round. Any other change of the config ends the notes that sound
+/// and plays on from the notes the position now has, as a jump of the song does.
 ///
 /// The notes are not part of it, so two clips that trim or split one take are two configs beside
 /// one [`ClipTimeline`](crate::ClipTimeline), whose clones share its packets.
@@ -37,7 +73,7 @@ use tutti_units::{Beat, BeatDuration};
 ///
 /// # Saving a clip
 ///
-/// With the `serde` feature the config is saved as its three fields. A [`ClipTimeline`] is not:
+/// With the `serde` feature the config is saved as its four fields. A [`ClipTimeline`] is not:
 /// the saved form of notes is the MIDI Clip File (M2-116).
 /// [`ClipTimeline::to_clip`](crate::ClipTimeline::to_clip) makes one, with the config that goes
 /// beside it.
@@ -85,9 +121,16 @@ pub struct MidiClipConfig {
     pub content_start: Beat,
     /// How long the clip lasts, or `None` for a clip with no end.
     pub length: Option<BeatDuration>,
+    /// The beats of the notes that repeat until the clip ends, or `None` for notes that play once.
+    /// It has to end after [`content_start`](Self::content_start), and may start before it.
+    pub content_loop: Option<LoopRegion>,
 }
 
 impl MidiClipConfig {
+    /// The length of the shortest [`content_loop`](Self::content_loop), a 64th of a beat. It bounds
+    /// how often one call of a player comes to the loop's end.
+    pub const MIN_CONTENT_LOOP: BeatDuration = BeatDuration::new(1.0 / 64.0);
+
     /// Creates a clip that plays its notes from their beat 0, from song beat `start`, with no
     /// end.
     ///
@@ -106,6 +149,7 @@ impl MidiClipConfig {
             start,
             content_start: Beat::ZERO,
             length: None,
+            content_loop: None,
         }
     }
 
@@ -145,6 +189,30 @@ impl MidiClipConfig {
         self
     }
 
+    /// Sets [`content_loop`](Self::content_loop), the beats of the notes that repeat.
+    ///
+    /// They repeat until the clip's [`length`](Self::length) is over, and without a length they
+    /// repeat without end. See [`MidiClipConfig`](Self#repeating-a-part-of-the-notes).
+    ///
+    /// # Examples
+    ///
+    /// An upbeat, and then the bar after it again and again:
+    ///
+    /// ```
+    /// use tutti_midi_effects::MidiClipConfig;
+    /// use tutti_midi_effects::tutti_timeline::LoopRegion;
+    /// use tutti_units::Beat;
+    ///
+    /// let bar = LoopRegion::new(Beat::new(1.0), Beat::new(5.0)).unwrap();
+    /// let clip = MidiClipConfig::new(Beat::ZERO).with_content_loop(bar);
+    /// assert_eq!(clip.content_loop, Some(bar));
+    /// ```
+    #[must_use]
+    pub fn with_content_loop(mut self, content_loop: LoopRegion) -> Self {
+        self.content_loop = Some(content_loop);
+        self
+    }
+
     /// Takes from `to` each field in which it differs from `from`, and leaves the others as they
     /// are.
     ///
@@ -174,6 +242,7 @@ impl MidiClipConfig {
             start,
             content_start,
             length,
+            content_loop,
         } = to;
         if *start != from.start {
             self.start = *start;
@@ -184,6 +253,9 @@ impl MidiClipConfig {
         if *length != from.length {
             self.length = *length;
         }
+        if *content_loop != from.content_loop {
+            self.content_loop = *content_loop;
+        }
     }
 
     /// Returns whether a clip can be played as this one says.
@@ -193,7 +265,10 @@ impl MidiClipConfig {
     /// # Errors
     ///
     /// Returns [`MidiClipError::Start`] or [`MidiClipError::ContentStart`] for a beat that is not
-    /// finite, and [`MidiClipError::Length`] for a length that is not above zero and finite.
+    /// finite, and [`MidiClipError::Length`] for a length that is not above zero and finite. For a
+    /// loop that ends at or before [`content_start`](Self::content_start) it returns
+    /// [`MidiClipError::LoopBeforeContent`], and for one shorter than
+    /// [`MIN_CONTENT_LOOP`](Self::MIN_CONTENT_LOOP) [`MidiClipError::LoopTooShort`].
     ///
     /// # Examples
     ///
@@ -215,12 +290,25 @@ impl MidiClipConfig {
         if !self.content_start.get().is_finite() {
             return Err(MidiClipError::ContentStart);
         }
-        match self.length {
-            Some(length) if !(length.get() > 0.0 && length.get().is_finite()) => {
-                Err(MidiClipError::Length { length })
-            }
-            _ => Ok(()),
+        if let Some(length) = self.length
+            && !(length.get() > 0.0 && length.get().is_finite())
+        {
+            return Err(MidiClipError::Length { length });
         }
+        if let Some(content_loop) = self.content_loop {
+            if content_loop.end() <= self.content_start {
+                return Err(MidiClipError::LoopBeforeContent {
+                    content_loop,
+                    content_start: self.content_start,
+                });
+            }
+            // A loop moved along the notes can be a rounding shorter than it was.
+            let rounding = BeatDuration::new(1e-6);
+            if content_loop.length() < Self::MIN_CONTENT_LOOP - rounding {
+                return Err(MidiClipError::LoopTooShort { content_loop });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -247,6 +335,18 @@ pub enum MidiClipError {
         /// The length given.
         length: BeatDuration,
     },
+    /// The loop ends at or before the beat the content starts at, so nothing would come to it.
+    LoopBeforeContent {
+        /// The loop given.
+        content_loop: LoopRegion,
+        /// The beat the content starts at.
+        content_start: Beat,
+    },
+    /// The loop is shorter than [`MidiClipConfig::MIN_CONTENT_LOOP`].
+    LoopTooShort {
+        /// The loop given.
+        content_loop: LoopRegion,
+    },
 }
 
 impl fmt::Display for MidiClipError {
@@ -255,6 +355,21 @@ impl fmt::Display for MidiClipError {
             Self::Start => f.write_str("the start of a clip is a finite beat"),
             Self::ContentStart => f.write_str("the content of a clip starts at a finite beat"),
             Self::Length { length } => write!(f, "a clip cannot be {length:?} long"),
+            Self::LoopBeforeContent {
+                content_loop,
+                content_start,
+            } => write!(
+                f,
+                "the loop of a clip's notes ends on beat {}, not after their start on beat {}",
+                content_loop.end().get(),
+                content_start.get()
+            ),
+            Self::LoopTooShort { content_loop } => write!(
+                f,
+                "the loop of a clip's notes is {} beats long, and the shortest is {}",
+                content_loop.length().get(),
+                MidiClipConfig::MIN_CONTENT_LOOP.get()
+            ),
         }
     }
 }

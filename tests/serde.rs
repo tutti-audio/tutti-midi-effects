@@ -7,6 +7,7 @@ use core::fmt::Debug;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tutti_midi_effects::tutti_timeline::LoopRegion;
 use tutti_midi_effects::{
     ArpSettings, DelaySettings, Exponent, Kind, MidiClipConfig, Pass, Pattern, RepeatSettings,
     Routes, Transposition, VelocityLaw,
@@ -144,13 +145,18 @@ fn a_midi_clip_saves_where_it_is_and_reads_back() {
     saves_as(
         &MidiClipConfig::new(Beat::new(16.0))
             .with_content_start(Beat::new(4.0))
-            .with_length(BeatDuration::new(8.0)),
-        r#"{"start":16.0,"content_start":4.0,"length":8.0}"#,
+            .with_length(BeatDuration::new(8.0))
+            .with_content_loop(LoopRegion::new(Beat::new(2.0), Beat::new(6.0)).unwrap()),
+        r#"{"start":16.0,"content_start":4.0,"length":8.0,"content_loop":[2.0,6.0]}"#,
     );
     saves_as(
         &MidiClipConfig::new(Beat::new(-2.0)),
-        r#"{"start":-2.0,"content_start":0.0,"length":null}"#,
+        r#"{"start":-2.0,"content_start":0.0,"length":null,"content_loop":null}"#,
     );
     refused::<MidiClipConfig>(r#"{"content_start":0.0,"length":null}"#);
     refused::<MidiClipConfig>(r#"{"start":0.0,"length":null}"#);
+    // A loop that ends where it starts.
+    refused::<MidiClipConfig>(
+        r#"{"start":0.0,"content_start":0.0,"length":null,"content_loop":[1.0,1.0]}"#,
+    );
 }

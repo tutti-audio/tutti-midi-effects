@@ -3,9 +3,9 @@
 use core::fmt;
 use core::ops::Range;
 
-use tutti_timeline::{Playback, Run, RunCursor, Transport};
+use tutti_timeline::{LoopRegion, Playback, Run, RunCursor, Transport};
 use tutti_ump::Ump;
-use tutti_units::{Beat, BeatDuration, Frame, Losses};
+use tutti_units::{Beat, BeatDuration, Frame, Losses, Real};
 use tutti_universal_sysex::tuning::{self, Capacity};
 
 use crate::chase::{Budget, Chase, Progress};
@@ -55,8 +55,21 @@ use tutti_ump::sender::{Counts, Relay};
 /// *Entering again*, the player takes it that others have sent to the output since, and its chase
 /// sends all that the clip states there.
 ///
-/// Changing the edges of a clip while the position stays inside it sends nothing. Say
-/// [`clip_replaced`](Self::clip_replaced) when the notes change, or they move in the song.
+/// Changing the edges of a clip while the position stays inside it sends nothing. A clip whose
+/// notes move under the position is chased at its new place, as
+/// [`MidiClipConfig`](MidiClipConfig#changing-a-clip-that-plays) says. Say
+/// [`clip_replaced`](Self::clip_replaced) when the notes are others.
+///
+/// # A loop in the notes
+///
+/// Where the clip's [`content_loop`](MidiClipConfig::content_loop) repeats, the player does on that
+/// frame what it does for a jump (below): the notes end, the pedals lift, and the settings of the
+/// loop's start are chased. A Group that was sent nothing but notes since the last repeat is not
+/// read again.
+///
+/// All the repeats of one call share the steps of one chase ([`CHASE_STEPS`](Self::CHASE_STEPS)).
+/// Where they need more, the notes of the repeats that find none left are not sent. That takes a
+/// loop shorter than the call, with settings on several Groups in it and many before it.
 ///
 /// A System Exclusive message goes out whole on one frame ([`ClipTimeline`]).
 ///
@@ -179,8 +192,10 @@ pub struct ClipPlayer {
     /// Where the transport jumps, span after span.
     jumps: RunCursor,
     chase: Chase,
-    /// The next event of the clip.
-    cursor: usize,
+    /// The next event of the clip, and the time round the loop of its notes it is on.
+    spot: Spot,
+    /// The config of the last call.
+    config: Option<MidiClipConfig>,
     /// What the transport did in the last call.
     seen: Seen,
     /// Where the player is with the clip.
@@ -206,7 +221,7 @@ pub struct ClipPlayer {
 impl fmt::Debug for ClipPlayer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClipPlayer")
-            .field("cursor", &self.cursor)
+            .field("spot", &self.spot)
             .field("place", &self.place)
             .field("chasing", &self.chase.progress())
             .field("counts", &self.counts())
@@ -245,7 +260,8 @@ impl ClipPlayer {
             sender: Relay::new(notes),
             jumps: RunCursor::default(),
             chase: Chase::new(Capacity::DEFAULT, default_modes()),
-            cursor: 0,
+            spot: Spot::default(),
+            config: None,
             seen: Seen::Nothing,
             place: Place::Outside,
             relocate: false,
@@ -363,14 +379,10 @@ impl ClipPlayer {
         self.sender.max_releases()
     }
 
-    /// Says that [`process`](Self::process) gets a clip with other notes, or one whose notes stand
-    /// elsewhere in the song, from the next call on.
+    /// Says that [`process`](Self::process) gets another [`ClipTimeline`] from the next call on.
     ///
-    /// That is another [`ClipTimeline`], or another difference of
-    /// [`start`](MidiClipConfig::start) and [`content_start`](MidiClipConfig::content_start). That
-    /// call ends the notes of the old clip and chases the new one. Another
-    /// [`length`](MidiClipConfig::length) needs no call, nor does a trim that moves both beats by
-    /// as much.
+    /// That call ends the notes of the old one and chases the new one. A change of the config needs
+    /// no call: the player compares it with the one before.
     ///
     /// # Examples
     ///
@@ -386,13 +398,12 @@ impl ClipPlayer {
     /// # let transport = Transport::new(tempo, Default::default(), SampleRate::HZ_48000, Samples::new(512))
     /// #     .with_playback(playing)?;
     ///
-    /// let notes = ClipTimeline::default();
-    /// let first = MidiClipConfig::new(Beat::ZERO);
-    /// let moved = MidiClipConfig::new(Beat::new(1.0));
+    /// let clip = MidiClipConfig::new(Beat::ZERO);
+    /// let (first, second) = (ClipTimeline::default(), ClipTimeline::default());
     /// let mut player = ClipPlayer::new(128);
-    /// player.process(&notes, &first, &transport, Frame::ZERO..Frame::new(64), |_, _: Ump| true);
+    /// player.process(&first, &clip, &transport, Frame::ZERO..Frame::new(64), |_, _: Ump| true);
     /// player.clip_replaced();
-    /// player.process(&notes, &moved, &transport, Frame::new(64)..Frame::new(128), |_, _| true);
+    /// player.process(&second, &clip, &transport, Frame::new(64)..Frame::new(128), |_, _| true);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn clip_replaced(&mut self) {
@@ -448,15 +459,18 @@ impl ClipPlayer {
     ) {
         let (start, end) = (span.start, span.end);
         self.budget = Budget::for_call(Self::CHASE_STEPS);
-        self.sender.flush(|packet| emit(start, packet));
+        // Nothing may cut a System Exclusive message, so the rest of one goes first.
+        let whole = self.finish_chased_message(start, &mut emit);
+        if whole {
+            self.sender.flush(|packet| emit(start, packet));
+        }
         if matches!(transport.playback(), Playback::Stopped { .. }) {
             self.seen = Seen::Stopped;
             self.place = Place::Outside;
             self.relocate = false;
             self.entry_ahead = None;
             self.wrap_ahead = None;
-            // What is part way sent is finished: nothing may cut a System Exclusive message.
-            if !self.finish_chased_message(start, &mut emit) {
+            if !whole {
                 return;
             }
             self.end_notes(start, &mut emit);
@@ -471,12 +485,12 @@ impl ClipPlayer {
         if !span.is_empty() {
             self.seen = Seen::Playing;
         }
-        // Nothing may cut a System Exclusive message, so the rest of one goes first.
-        if !self.finish_chased_message(start, &mut emit) || span.is_empty() {
+        if !whole || span.is_empty() {
             return;
         }
         self.midi1 = notes.is_midi1();
         let window = Window::new(clip);
+        self.follow(notes, clip, window, transport, start);
         for (nth, run) in self.jumps.runs(transport, span).enumerate() {
             if !self.play_run(
                 notes,
@@ -502,6 +516,43 @@ impl ClipPlayer {
             self.wrap_ahead = (transport.jumps_between(end, next).total() > 0).then_some(end);
         }
         self.count_losses();
+    }
+
+    /// Takes up `clip` from frame `at` on, in place of the config of the call before. The notes that
+    /// sound go on where the position has the same place in them.
+    fn follow(
+        &mut self,
+        notes: &ClipTimeline,
+        clip: &MidiClipConfig,
+        window: Option<Window>,
+        transport: &Transport,
+        at: Frame,
+    ) {
+        let before = self.config.replace(*clip);
+        let Some(before) = before.filter(|before| before != clip) else {
+            return;
+        };
+        let (Some(before), Some(window)) = (Window::new(&before), window) else {
+            return;
+        };
+        if self.place == Place::Inside {
+            // Where a pass ends on this very frame, the run still has that end to play.
+            let pass = window.pass(transport, at);
+            let ending = pass
+                .checked_sub(1)
+                .filter(|&pass| window.ends_on(transport, pass, at));
+            let same = |&pass: &u64| before.is_as_far_as(self.spot.pass, window, pass);
+            match ending.into_iter().chain([pass]).find(same) {
+                Some(pass) => self.spot.pass = pass,
+                None => self.relocate = true,
+            }
+        } else if !before.is_as_far_as(0, window, 0) {
+            self.place = Place::Outside;
+            self.entry_ahead = None;
+        } else if let Place::Entering { on, .. } = self.place {
+            let spot = window.spot(notes, transport, Frame::new(on.get() - 1));
+            self.place = Place::Entering { on, spot };
+        }
     }
 
     /// Plays one run of a span, in which the position moves evenly; `first` for the run that
@@ -534,7 +585,10 @@ impl ClipPlayer {
                     return false;
                 }
             } else if (first && self.relocate) || run.jumped() {
-                self.locate(clip, window, transport, start, emit);
+                if !self.locate(clip, window, transport, start, emit) {
+                    self.relocate = true;
+                    return false;
+                }
             } else if first && self.chase.progress() == Progress::Settings {
                 self.catch_up(clip, false, start, emit);
             }
@@ -551,7 +605,7 @@ impl ClipPlayer {
                     .filter(|&at| at < end && inside(at).is_some())
             };
             if let Some(at) = reached {
-                let cursor = window.cursor(clip, transport, at);
+                let spot = window.spot(clip, transport, at);
                 // Where playback starts from a stop, no clip sounds that would have to end
                 // its notes first.
                 let starts = match seen {
@@ -562,19 +616,19 @@ impl ClipPlayer {
                 let foreseen =
                     !first || at > start || starts || (!unforeseen && self.entry_ahead == Some(at));
                 if foreseen {
-                    self.enter(clip, cursor, at, emit);
+                    self.enter(clip, spot, at, emit);
                     from = at;
                 } else {
                     let on = Frame::new(at.get().saturating_add(1));
-                    self.place = Place::Entering { on, cursor };
+                    self.place = Place::Entering { on, spot };
                 }
             }
         }
-        if let Place::Entering { on, cursor } = self.place
+        if let Place::Entering { on, spot } = self.place
             && on < end
         {
             if inside(on).is_some() {
-                self.enter(clip, cursor, on, emit);
+                self.enter(clip, spot, on, emit);
                 from = on;
             } else {
                 self.place = Place::Outside;
@@ -589,11 +643,32 @@ impl ClipPlayer {
         // A wrap on the frame after a span is one only of a loop.
         let wraps = end < span_end || transport.loop_region().is_some();
         let out = window.leaves_on(transport, from, end, wraps);
-        // What waits for the settings at the position is played once they are there.
-        if self.chase.progress() != Progress::Settings {
-            let until = out.unwrap_or(end);
-            let position = position.unwrap_or_else(|| transport.position_at(from).beat);
-            self.play(clip, window, transport, (from..until, position), emit);
+        let until = out.unwrap_or(end);
+        let mut position = position.unwrap_or_else(|| transport.position_at(from).beat);
+        // The times round the loop of the notes that end in the run, one on a frame at the most: so
+        // far out in the song that a loop's length is lost in rounding, each would end on the frame
+        // it starts on.
+        let mut repeated = None;
+        while let Some((beat, at)) = window
+            .pass_end(self.spot.pass)
+            .and_then(|beat| Some((beat, frame_on(transport, beat, position, from)?)))
+            .filter(|&(_, at)| at < until && repeated != Some(at))
+        {
+            self.play(clip, window, transport, (from, at, position), emit);
+            if !self.finish_chased_message(at, emit) {
+                return false;
+            }
+            position = transport.position_at(at).beat.max(beat);
+            let pass = window
+                .pass(transport, at)
+                .max(self.spot.pass.saturating_add(1));
+            self.chase_from(clip, window.start_of_pass(clip, pass), at, emit);
+            from = at;
+            repeated = Some(at);
+        }
+        if from < until {
+            let last = Frame::new(until.get() - 1);
+            self.play(clip, window, transport, (from, last, position), emit);
         }
         match out {
             Some(out) => self.leave(Frame::new(out.get() - 1).max(from), emit),
@@ -621,11 +696,11 @@ impl ClipPlayer {
         self.lost = lost;
     }
 
-    /// Comes into the clip on frame `at`, with `cursor` as its next event.
+    /// Comes into the clip on frame `at`, at `spot`.
     fn enter(
         &mut self,
         clip: &ClipTimeline,
-        cursor: usize,
+        spot: Spot,
         at: Frame,
         emit: &mut dyn FnMut(Frame, Ump) -> bool,
     ) {
@@ -634,10 +709,11 @@ impl ClipPlayer {
             self.left = false;
         }
         self.place = Place::Inside;
-        self.chase_from(clip, cursor, at, emit);
+        self.chase_from(clip, spot, at, emit);
     }
 
-    /// Goes on from where the transport is at `at`, inside the clip.
+    /// Goes on from where the transport is at `at`, inside the clip. Returns `false`, having done
+    /// nothing, if a System Exclusive message of a chase is part way sent and stays so.
     fn locate(
         &mut self,
         clip: &ClipTimeline,
@@ -645,26 +721,29 @@ impl ClipPlayer {
         transport: &Transport,
         at: Frame,
         emit: &mut dyn FnMut(Frame, Ump) -> bool,
-    ) {
-        if let Some(window) = window {
-            let cursor = window.cursor(clip, transport, at);
-            self.chase_from(clip, cursor, at, emit);
+    ) -> bool {
+        if !self.finish_chased_message(at, emit) {
+            return false;
         }
+        if let Some(window) = window {
+            self.chase_from(clip, window.spot(clip, transport, at), at, emit);
+        }
+        true
     }
 
-    /// Ends the notes, and tells the output the status of the controllers before event `cursor`.
+    /// Ends the notes, and tells the output the status of the controllers before `spot`.
     fn chase_from(
         &mut self,
         clip: &ClipTimeline,
-        cursor: usize,
+        spot: Spot,
         at: Frame,
         emit: &mut dyn FnMut(Frame, Ump) -> bool,
     ) {
         self.end_notes(at, emit);
-        self.cursor = cursor;
+        self.spot = spot;
         // A loop may wrap before the chase of where it starts is over: it goes on, and what it
         // has sent stays.
-        self.chase.start(clip, self.cursor);
+        self.chase.start(clip, self.spot.cursor);
         self.catch_up(clip, false, at, emit);
     }
 
@@ -719,33 +798,33 @@ impl ClipPlayer {
             });
     }
 
-    /// The events whose beats playback reaches in `span`.
+    /// The events that playback reaches from frame `from` up to and with `last`, on this time round
+    /// the loop. None of them go while the settings at the position are not sent. The position on
+    /// `from` is `position`.
     fn play(
         &mut self,
         clip: &ClipTimeline,
         window: Window,
         transport: &Transport,
-        (span, position): (Range<Frame>, Beat),
+        (from, last, position): (Frame, Frame, Beat),
         emit: &mut dyn FnMut(Frame, Ump) -> bool,
     ) {
-        if span.is_empty() {
+        if last < from || self.chase.progress() == Progress::Settings {
             return;
         }
         let tunings_to_come = self.chase.progress() == Progress::Tunings;
-        while let Some(&(content_beat, packet)) = clip.packets().get(self.cursor) {
-            if tunings_to_come && tuning::may_use_program(packet) {
+        while let Some(&(content_beat, packet)) = clip.packets().get(self.spot.cursor) {
+            if window.is_past_the_loop(content_beat)
+                || (tunings_to_come && tuning::may_use_program(packet))
+            {
                 break;
             }
-            let beat = window.song_beat(content_beat);
-            let at = if beat <= position {
-                Some(span.start)
-            } else {
-                transport.next_frame_at(beat, span.start)
-            };
-            let Some(at) = at.filter(|&at| at < span.end) else {
+            let beat = window.song_beat(content_beat, self.spot.pass);
+            let Some(at) = frame_on(transport, beat, position, from).filter(|&at| at <= last)
+            else {
                 break;
             };
-            self.cursor += 1;
+            self.spot.cursor += 1;
             let chase = &mut self.chase;
             let _ = self.sender.send(packet, |packet| {
                 let taken = emit(at, packet);
@@ -755,7 +834,7 @@ impl ClipPlayer {
                 taken
             });
         }
-        self.chase.played_to(self.cursor);
+        self.chase.played_to(self.spot.cursor);
     }
 }
 
@@ -768,24 +847,46 @@ enum Seen {
     Playing,
 }
 
+/// A place in a clip's notes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Spot {
+    /// The next event.
+    cursor: usize,
+    /// How many times the loop of the notes has repeated.
+    pass: u64,
+}
+
+/// The frame, from `from` on, on which the song comes to `beat`: `from` itself for one that is not
+/// after `position`, which `from` has.
+fn frame_on(transport: &Transport, beat: Beat, position: Beat, from: Frame) -> Option<Frame> {
+    if beat <= position {
+        Some(from)
+    } else {
+        transport.next_frame_at(beat, from)
+    }
+}
+
 /// Where a player is with its clip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Place {
     /// The position is not in the clip, or the song does not play.
     Outside,
     /// The position came into the clip without this being known before: the player comes in on
-    /// frame `on`, with `cursor` as its next event.
-    Entering { on: Frame, cursor: usize },
+    /// frame `on`, at `spot`.
+    Entering { on: Frame, spot: Spot },
     /// The clip plays.
     Inside,
 }
 
-/// The beats of the song a clip takes up, and where its content stands in them.
+/// The beats of the song a clip takes up, and where its content stands in them: on each *pass*, a
+/// time round the loop of the notes, later by the loop's length. Pass 0 starts at the content's
+/// start, and each after it at the loop's.
 #[derive(Clone, Copy)]
 struct Window {
     start: Beat,
     content_start: Beat,
     end: Option<Beat>,
+    content_loop: Option<LoopRegion>,
 }
 
 impl Window {
@@ -796,12 +897,76 @@ impl Window {
             start: clip.start,
             content_start: clip.content_start,
             end: clip.length.map(|length| clip.start + length),
+            content_loop: clip.content_loop,
         })
     }
 
-    /// The song beat on which content beat `beat` stands.
-    fn song_beat(self, beat: Beat) -> Beat {
-        self.start + (beat - self.content_start)
+    /// The song beat on which content beat `beat` stands on pass `pass`.
+    fn song_beat(self, beat: Beat, pass: u64) -> Beat {
+        self.start + (beat - self.content_start) + self.repeated(pass)
+    }
+
+    /// How much later the notes stand on pass `pass` than on the first.
+    fn repeated(self, pass: u64) -> BeatDuration {
+        match self.content_loop {
+            // The longest loop has an infinite length, whose product with 0 is no number.
+            Some(region) if pass > 0 => region.length() * pass as f64,
+            _ => BeatDuration::ZERO,
+        }
+    }
+
+    /// The song beat on which pass `pass` ends, or `None` for notes that play once.
+    fn pass_end(self, pass: u64) -> Option<Beat> {
+        self.content_loop
+            .map(|region| self.song_beat(region.end(), pass))
+    }
+
+    /// Whether the notes repeat before they come to content beat `beat`.
+    fn is_past_the_loop(self, beat: Beat) -> bool {
+        self.content_loop.is_some_and(|region| beat >= region.end())
+    }
+
+    /// Whether the notes stand as far on in the song here on pass `pass` as in `other` on
+    /// `other_pass`, up to the rounding of sums of beats.
+    fn is_as_far_as(self, pass: u64, other: Self, other_pass: u64) -> bool {
+        let apart = self.song_beat(Beat::ZERO, pass) - other.song_beat(Beat::ZERO, other_pass);
+        apart.get().abs() <= ROUNDING
+    }
+
+    /// The pass that plays on frame `at`, inside the clip.
+    fn pass(self, transport: &Transport, at: Frame) -> u64 {
+        let Some(region) = self.content_loop else {
+            return 0;
+        };
+        let position = transport.position_at(at).beat;
+        let past = position - self.song_beat(region.end(), 0);
+        let ended = past.get() / region.length().get();
+        // The pass ends on the frame that reaches its end, whose position can read a rounding
+        // short of it.
+        let next = Real::round(ended).max(0.0) as u64;
+        if reaches(transport, position, self.song_beat(region.end(), next), at) {
+            next.saturating_add(1)
+        } else {
+            Real::ceil(ended).max(0.0) as u64
+        }
+    }
+
+    /// Whether pass `pass`, which is over on frame `at`, ended on that frame.
+    fn ends_on(self, transport: &Transport, pass: u64, at: Frame) -> bool {
+        let position = transport.position_at(at).beat;
+        self.pass_end(pass)
+            .is_some_and(|end| position - end < a_frame(transport, at))
+    }
+
+    /// The first event of pass `pass`, one after the first.
+    fn start_of_pass(self, clip: &ClipTimeline, pass: u64) -> Spot {
+        let start = self
+            .content_loop
+            .map_or(self.content_start, LoopRegion::start);
+        Spot {
+            cursor: clip.packets().partition_point(|e| e.0 < start),
+            pass,
+        }
     }
 
     /// The position on frame `at`, if the song plays inside the clip there.
@@ -810,13 +975,7 @@ impl Window {
             return None;
         }
         let position = transport.position_at(at).beat;
-        // As `next_frame_at` says, which also counts a frame whose position reads a rounding
-        // short of the beat. Far short of it, the position alone says.
-        let reached = |beat: Beat| {
-            position >= beat
-                || (beat.get() - position.get() < 1e-6
-                    && transport.next_frame_at(beat, at) == Some(at))
-        };
+        let reached = |beat| reaches(transport, position, beat, at);
         (reached(self.start) && !self.end.is_some_and(reached)).then_some(position)
     }
 
@@ -844,18 +1003,46 @@ impl Window {
         ended.or_else(wrapped)
     }
 
-    /// The next event of `clip` for a player that comes to the position of frame `at`.
-    fn cursor(self, clip: &ClipTimeline, transport: &Transport, at: Frame) -> usize {
+    /// The place in `clip` of a player that comes to the position of frame `at`.
+    fn spot(self, clip: &ClipTimeline, transport: &Transport, at: Frame) -> Spot {
         let position = transport.position_at(at).beat;
-        let here = self.content_start + (position - self.start);
+        let pass = self.pass(transport, at);
+        let here = self.content_start + (position - self.start) - self.repeated(pass);
         // An event less than a frame behind the position is on this frame, one of the first frame
         // of the clip too, where the clip before it has ended. What is before is chased.
-        let frame = transport
-            .frames_per_beat_at(at)
-            .map_or(0.0, |fpb| 1.0 / fpb.get());
-        let after = here - BeatDuration::new(frame * (1.0 - 1e-6));
-        clip.packets().partition_point(|e| e.0 <= after)
+        let after = here - a_frame(transport, at);
+        let cursor = clip.packets().partition_point(|e| e.0 <= after);
+        // What is before the loop's start is not in the loop, however little.
+        let first = if pass > 0 {
+            self.start_of_pass(clip, pass).cursor
+        } else {
+            0
+        };
+        Spot {
+            cursor: cursor.max(first),
+            pass,
+        }
     }
+}
+
+/// How long frame `at` lasts in beats, less a rounding.
+fn a_frame(transport: &Transport, at: Frame) -> BeatDuration {
+    let frame = transport
+        .frames_per_beat_at(at)
+        .map_or(0.0, |fpb| 1.0 / fpb.get());
+    BeatDuration::new(frame * (1.0 - 1e-6))
+}
+
+/// How far apart two sums of the same beats can be, in beats, at the most.
+const ROUNDING: f64 = 1e-6;
+
+/// Whether the song has reached `beat` on frame `at`, whose position is `position`.
+///
+/// It is as `next_frame_at` says, which also counts a frame whose position reads a rounding short
+/// of the beat. Far short of it, the position alone says.
+fn reaches(transport: &Transport, position: Beat, beat: Beat, at: Frame) -> bool {
+    position >= beat
+        || (beat.get() - position.get() < ROUNDING && transport.next_frame_at(beat, at) == Some(at))
 }
 
 /// Sends a packet the sender does not read, and tells it of one the output took.

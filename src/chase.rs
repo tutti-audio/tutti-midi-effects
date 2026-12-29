@@ -13,7 +13,7 @@ use tutti_universal_sysex::tuning::Capacity;
 use tutti_universal_sysex::{DeviceId, universal};
 
 use crate::clip::ClipTimeline;
-use crate::index::place;
+use crate::index::{is_of_a_note, place};
 use crate::reading::{GROUPS, Reading, config};
 
 /// The packets of a chase one call writes.
@@ -112,6 +112,12 @@ pub(crate) struct Chase {
     sounding: u16,
     /// Bit `g`: it may have been sent a tuning program of Group `g`.
     tuned: u16,
+    /// Bit `g`: the output has what the clip states of Group `g` before event `start` of it, and was
+    /// sent nothing but notes since. So a jump back there, as each repeat of a loop is, reads
+    /// nothing of the Group.
+    up_to_date: u16,
+    /// The clip's first event that is not before the position last chased.
+    start: usize,
     /// The clip's next event.
     played: usize,
     loaded: Option<Loaded>,
@@ -148,6 +154,8 @@ impl Chase {
             told,
             sounding: 0,
             tuned: 0,
+            up_to_date: 0,
+            start: 0,
             played: 0,
             loaded: None,
             job: None,
@@ -178,6 +186,9 @@ impl Chase {
         if let Some(told) = self.told.get_mut(group) {
             told.sent(packet);
             self.sounding |= 1 << group;
+            if !is_of_a_note(&packet) {
+                self.up_to_date &= !(1 << group);
+            }
         }
     }
 
@@ -185,6 +196,7 @@ impl Chase {
     pub(crate) fn forget(&mut self) {
         self.replace_job(None);
         self.loaded = None;
+        self.up_to_date = 0;
         self.played = 0;
     }
 
@@ -204,6 +216,7 @@ impl Chase {
     pub(crate) fn reset_record(&mut self) {
         self.drop_job();
         self.loaded = None;
+        self.up_to_date = 0;
         self.played = 0;
         for (group, told) in self.told.iter_mut().enumerate() {
             if self.sounding & (1 << group) != 0 {
@@ -238,6 +251,10 @@ impl Chase {
         if self.resumes(clip, cursor) {
             return;
         }
+        if !chases_the_same(clip, self.start, cursor) {
+            self.up_to_date = 0;
+        }
+        self.start = cursor;
         self.tuned |= clip.index().tuned;
         self.played = cursor;
         self.replace_job(Some(Job {
@@ -255,6 +272,7 @@ impl Chase {
         if returning || (self.job.is_none() && self.sounding == 0) {
             return;
         }
+        self.up_to_date = 0;
         self.replace_job(Some(Job {
             pass: Pass::LiftToStart,
             end: 0,
@@ -365,7 +383,12 @@ impl Chase {
                 return;
             }
             let done = if matches!(job.pass, Pass::Lift | Pass::LiftToStart) {
-                self.lift(group, midi1, budget, send)
+                let writes = budget.writes;
+                let done = self.lift(group, midi1, budget, send);
+                if budget.writes != writes {
+                    self.up_to_date &= !(1 << group);
+                }
+                done
             } else {
                 self.walk_on(group, job.pass == Pass::Back, midi1, budget, send)
             };
@@ -377,6 +400,9 @@ impl Chase {
                 return;
             }
             self.walk = None;
+            if job.pass == Pass::Settings {
+                self.up_to_date |= 1 << group;
+            }
             if job.pass == Pass::Back {
                 self.sounding &= !(1 << group);
                 // The next chase writes all it wrote to a fresh output.
@@ -398,7 +424,7 @@ impl Chase {
         self.job = match job.pass {
             Pass::Lift => Some(Job {
                 pass: Pass::Settings,
-                next: groups,
+                next: groups & !self.up_to_date,
                 ..job
             }),
             // Only a Group that may have a tuning program stored has any for a second walk.

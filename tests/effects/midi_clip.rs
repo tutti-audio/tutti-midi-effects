@@ -5,7 +5,7 @@ use assert_no_alloc::assert_no_alloc;
 use tutti_midi_effects::tutti_general_midi::receiver::{InitializedMode, Modes};
 use tutti_midi_effects::tutti_midi_file::clip::Timeline;
 use tutti_midi_effects::tutti_midi1::receiver::PedalsAndModes;
-use tutti_midi_effects::tutti_timeline::{Command, Machine, StopMode, Transport};
+use tutti_midi_effects::tutti_timeline::{Command, LoopRegion, Machine, StopMode, Transport};
 use tutti_midi_effects::{ClipPlayer, ClipTimeline, MidiClipConfig, MidiClipError};
 use tutti_midi1::{U7, channel_voice};
 use tutti_music::MeterMap;
@@ -494,6 +494,7 @@ fn only_the_fields_that_changed_are_taken_over() {
     let mut to = from.with_content_start(Beat::new(3.0));
     to.start = Beat::new(8.0);
     to.length = Some(BeatDuration::new(5.0));
+    to.content_loop = LoopRegion::new(Beat::new(3.0), Beat::new(4.0));
     let mut taken = mine;
     taken.apply_changes(&from, &to);
     assert_eq!(taken, to);

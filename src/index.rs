@@ -125,7 +125,7 @@ struct Chased {
 
 /// Whether `packet` is a message that tells a receiver nothing of its status: a Note On, a Note
 /// Off or a MIDI 1.0 Polyphonic Key Pressure.
-fn is_of_a_note(packet: &Ump) -> bool {
+pub(crate) fn is_of_a_note(packet: &Ump) -> bool {
     match packet.decode() {
         Ok(Message::Midi1ChannelVoice(_, voice)) => matches!(
             voice,

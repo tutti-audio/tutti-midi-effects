@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 
 use tutti_midi_effects::tutti_midi_file::Clip;
 use tutti_midi_effects::tutti_midi_file::clip::{BuildError, Part, Unsupported};
+use tutti_midi_effects::tutti_timeline::LoopRegion;
 use tutti_midi_effects::{ClipFileError, ClipPlayer, ClipTimeline, MidiClipConfig, MidiClipError};
 use tutti_ump::Ump;
 use tutti_units::{Beat, BeatDuration};
@@ -90,16 +91,20 @@ fn packets_beside_a_bound_stay_on_their_side() {
     }
 }
 
-#[test]
-fn packets_near_the_bounds_of_any_clip_stay_on_their_side() {
-    // xorshift64*, from a fixed seed.
+/// Numbers from 0 up to 1: xorshift64*, from a fixed seed.
+fn random() -> impl FnMut() -> f64 {
     let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-    let mut random = move || {
+    move || {
         state ^= state >> 12;
         state ^= state << 25;
         state ^= state >> 27;
         (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1_u64 << 53) as f64
-    };
+    }
+}
+
+#[test]
+fn packets_near_the_bounds_of_any_clip_stay_on_their_side() {
+    let mut random = random();
     for _ in 0..2_000 {
         let start = random() * 4.0 - 2.0;
         // From a tenth of a tick to four beats long.
@@ -251,4 +256,118 @@ fn what_a_file_cannot_have_is_refused_by_name() {
             .unwrap_err(),
         ClipFileError::Config(MidiClipError::Length { length })
     );
+}
+
+/// Each packet with where it is to the start of the content and to the two beats of the loop.
+fn sides_of_the_loop((notes, config): &Placed) -> Vec<(Ump, [bool; 3])> {
+    let region = config.content_loop.unwrap();
+    notes
+        .packets()
+        .iter()
+        .map(|&(beat, packet)| {
+            let bounds = [config.content_start, region.start(), region.end()];
+            (packet, bounds.map(|bound| beat < bound))
+        })
+        .collect()
+}
+
+#[test]
+fn a_loop_is_saved_to_the_last_bit_and_packets_stay_on_their_side_of_it() {
+    let mut random = random();
+    for _ in 0..2_000 {
+        let first = random() * 2.0;
+        let region = LoopRegion::new(Beat::new(first), Beat::new(first + 0.1 + random())).unwrap();
+        // The start of the content is within three ticks of the loop's start, or anywhere up to its
+        // end.
+        let start = if random() < 0.5 {
+            first + (random() * 6.0 - 3.0) * TICK
+        } else {
+            random() * region.end().get()
+        };
+        let packets: Vec<(f64, Ump)> = (40..64)
+            .map(|key| {
+                let bound = [start, first, region.end().get()][usize::from(key % 3)];
+                (bound + (random() * 6.0 - 3.0) * TICK, on(key))
+            })
+            .collect();
+        let config = MidiClipConfig::new(Beat::new(1.0))
+            .with_content_start(Beat::new(start))
+            .with_content_loop(region);
+        // Its end is inside the third time round, and near its edges as often as not.
+        let third = region.end().get() + region.length().get();
+        let into = if random() < 0.5 {
+            (0.1 + random() * 3.0) * TICK
+        } else {
+            random() * 0.1
+        };
+        for end in [third + into, third - into] {
+            let config = config.with_length(BeatDuration::new(end - start));
+            let before = (clip(&packets), config);
+            let after = reloaded(&before);
+            assert_eq!(
+                sides_of_the_loop(&before),
+                sides_of_the_loop(&after),
+                "{before:?}"
+            );
+            let later = (after.1.content_start - config.content_start).get().round();
+            let saved = after.1.content_loop.unwrap();
+            assert_eq!(saved.start(), region.start() + BeatDuration::new(later));
+            assert_eq!(saved.end(), region.end() + BeatDuration::new(later));
+        }
+    }
+}
+
+#[test]
+fn a_loaded_clip_repeats_the_notes_it_repeated_to_its_end() {
+    // Three sevenths of a beat, 10 285.7 frames, from the second seventh on.
+    let seventh = |n: f64| n / 7.0;
+    let packets = [
+        (seventh(0.0), on(50)),
+        (seventh(1.0), on(60)),
+        (seventh(2.0), on(62)),
+        (seventh(3.0), on(64)),
+        (seventh(4.0), on(65)),
+    ];
+    let region = LoopRegion::new(Beat::new(seventh(1.0)), Beat::new(seventh(4.0))).unwrap();
+    let place = MidiClipConfig::new(Beat::ZERO)
+        .with_content_start(Beat::new(seventh(1.0)))
+        .with_content_loop(region);
+    // To the end of the hundredth time round, and to the second note of it.
+    for (sevenths, notes) in [(300.0, 300), (298.0, 298)] {
+        let before = (
+            clip(&packets),
+            place.with_length(BeatDuration::new(seventh(sevenths))),
+        );
+        let after = reloaded(&before);
+        for placed in [&before, &after] {
+            let mut player = ClipPlayer::new(64);
+            let out = play_placed(&mut player, placed, &[(0, rolling())], 0, 1_100_000, 4_096);
+            let ons = ons(&out);
+            assert_eq!(ons.len(), notes, "{placed:?}");
+            for (n, (at, key)) in (0..).zip(ons) {
+                assert_eq!(key, [60, 62, 64][n % 3]);
+                let exact = n as f64 / 7.0 * 24_000.0;
+                // A packet is up to a tick and a half later, 0.6 of a frame, and goes on the frame
+                // after its beat.
+                let late = at as f64 - exact;
+                assert!(
+                    (-1e-6..1.6).contains(&late),
+                    "note {n} is {late} frames late"
+                );
+            }
+        }
+    }
+}
+
+/// Moved later by two beats, this loop is a step of an `f64` shorter than a 64th of a beat.
+#[test]
+fn the_shortest_loop_can_still_be_played_once_it_is_saved() {
+    let start = 1.988;
+    let region = LoopRegion::new(Beat::new(start), Beat::new(start + 1.0 / 64.0)).unwrap();
+    let config = MidiClipConfig::new(Beat::ZERO).with_content_loop(region);
+    let before = (clip(&[(-1.5, on(50)), (start, on(60))]), config);
+    let (_, saved) = reloaded(&before);
+    let length = saved.content_loop.unwrap().length();
+    assert!(length < MidiClipConfig::MIN_CONTENT_LOOP, "{length:?}");
+    assert_eq!(saved.check(), Ok(()));
 }
