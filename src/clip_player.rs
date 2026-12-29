@@ -499,6 +499,17 @@ impl ClipPlayer {
         }
         self.midi1 = notes.is_midi1();
         let window = Window::new(clip);
+        // The song plays again after a stop that could not end the notes. They end here, before
+        // anything that moves the player looks at where it is.
+        if self.place == Place::Releasing {
+            if !self.leave(start, &mut emit) {
+                return;
+            }
+            // Coming in on this frame is a play from the stop: what the output was sent holds.
+            self.left = window
+                .and_then(|window| window.position_inside(transport, start))
+                .is_none();
+        }
         self.follow(notes, clip, window, transport, start);
         for (nth, run) in self.jumps.runs(transport, span).enumerate() {
             if !self.play_run(
@@ -587,14 +598,6 @@ impl ClipPlayer {
         let mut from = start;
         // The position on frame `from`, once it is read.
         let mut position = None;
-        // The song plays again after a stop that could not end the notes.
-        if self.place == Place::Releasing {
-            if !self.leave(start, emit) {
-                return false;
-            }
-            // Coming in on this frame is a play from the stop: what the output was sent holds.
-            self.left = inside(start).is_none();
-        }
         if self.place == Place::Inside {
             position = inside(start);
             if position.is_none() {
