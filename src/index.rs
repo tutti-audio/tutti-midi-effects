@@ -37,6 +37,8 @@ pub(crate) struct Checkpoint {
 pub(crate) struct Index {
     /// The modes its checkpoints are read in: they hold for a player of these alone.
     pub(crate) modes: Modes,
+    /// Whether the clip's Channel Voice messages are of the MIDI 1.0 Protocol, none of 2.0.
+    pub(crate) midi1: bool,
     /// Bit `g`: the clip has a message of Group `g` that a chase reads.
     pub(crate) groups: u16,
     /// Bit `g`: the clip stores a tuning program on Group `g`.
@@ -51,6 +53,7 @@ impl Default for Index {
     fn default() -> Self {
         Self {
             modes: default_modes(),
+            midi1: false,
             groups: 0,
             tuned: 0,
             chased: Box::default(),
@@ -92,6 +95,7 @@ impl Index {
         let checkpoints = checkpoints(&chased, groups, banks, modes);
         Self {
             modes,
+            midi1: is_midi1(packets),
             groups,
             tuned,
             chased: places
@@ -112,6 +116,19 @@ impl Index {
             .get(place(self.groups, group))
             .map_or(&[], |places| places)
     }
+}
+
+/// Whether the Channel Voice messages of `packets` are of the MIDI 1.0 Protocol, none of 2.0.
+fn is_midi1(packets: &[(Beat, Ump)]) -> bool {
+    let mut any = false;
+    for (_, packet) in packets {
+        match packet.decode() {
+            Ok(Message::Midi1ChannelVoice(..)) => any = true,
+            Ok(Message::Midi2ChannelVoice(..)) => return false,
+            _ => {}
+        }
+    }
+    any
 }
 
 /// A packet that a chase reads.

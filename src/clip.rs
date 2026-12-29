@@ -63,8 +63,6 @@ use crate::reading::default_modes;
 #[derive(Clone, Default)]
 pub struct ClipTimeline {
     packets: Arc<[(Beat, Ump)]>,
-    /// Whether its Channel Voice messages are of the MIDI 1.0 Protocol, none of 2.0.
-    midi1: bool,
     /// Worked out of the packets.
     index: Arc<Index>,
 }
@@ -179,7 +177,7 @@ impl ClipTimeline {
     }
 
     pub(crate) fn is_midi1(&self) -> bool {
-        self.midi1
+        self.index.midi1
     }
 
     /// `packets` in the order of their beats; those of one beat keep their order, so a Note Off
@@ -191,17 +189,9 @@ impl ClipTimeline {
         let mut packets: Vec<(Beat, Ump)> = packets.into();
         packets.sort_by(|a, b| a.0.get().total_cmp(&b.0.get()));
         gather_messages(&mut packets);
-        let protocol = |packet: &Ump| match packet.decode() {
-            Ok(Message::Midi1ChannelVoice(..)) => Some(true),
-            Ok(Message::Midi2ChannelVoice(..)) => Some(false),
-            _ => None,
-        };
-        let midi1 = packets.iter().any(|e| protocol(&e.1) == Some(true))
-            && !packets.iter().any(|e| protocol(&e.1) == Some(false));
         Ok(Self {
             index: Arc::new(Index::new(&packets, default_modes())),
             packets: packets.into(),
-            midi1,
         })
     }
 }
