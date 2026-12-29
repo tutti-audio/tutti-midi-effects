@@ -133,7 +133,19 @@ pub struct ClipRecorder {
     /// How many messages the laps have.
     kept: usize,
     lost: u64,
+    /// How many messages came after an `advance` had passed their frame.
+    late: u64,
     is_finished: bool,
+}
+
+/// Whether a recorder does anything with `packet`: records it, or ends notes for it.
+fn affects_recording(packet: Ump) -> bool {
+    is_voice(packet)
+        || is_reset(packet)
+        || matches!(
+            packet.message_type(),
+            MessageType::SysEx7 | MessageType::Data
+        )
 }
 
 /// One time through the range.
@@ -231,6 +243,7 @@ impl ClipRecorder {
             heard: Frame::ZERO,
             kept: 0,
             lost: 0,
+            late: 0,
             is_finished: false,
         })
     }
@@ -304,7 +317,8 @@ impl ClipRecorder {
     /// ([the frame of a message](Self#the-frame-of-a-message)).
     ///
     /// It takes effect with the [`advance`](Self::advance) that passes `at`. If an `advance` has
-    /// passed `at` already, the message counts as played on the frame that one took up to.
+    /// passed `at` already, the message counts as played on the frame that one took up to, and one
+    /// that would be recorded or would reset the input is counted as [late](Self::losses).
     ///
     /// # Examples
     ///
@@ -336,6 +350,9 @@ impl ClipRecorder {
             return;
         }
         // What was before `heard` is taken. A later beat cannot go back to it.
+        if at < self.heard && packet.is_some_and(affects_recording) {
+            self.late = self.late.saturating_add(1);
+        }
         let at = at.max(self.heard);
         let after = self.inputs.partition_point(|&(frame, ..)| frame <= at);
         self.inputs.insert(after, (at, source, packet));
@@ -841,7 +858,11 @@ impl ClipRecorder {
         self.is_finished
     }
 
-    /// Returns how many messages were lost: past a capacity, or System Exclusive that never ended.
+    /// Returns how many messages were lost or came late.
+    ///
+    /// A message is *lost* past a capacity, or where it is System Exclusive that never ended. It is
+    /// *late* where [`receive`](Self::receive) got it after an [`advance`](Self::advance) had
+    /// passed its frame: it is recorded, later than it was played.
     ///
     /// # Examples
     ///
@@ -856,7 +877,7 @@ impl ClipRecorder {
     /// ```
     #[must_use]
     pub fn losses(&self) -> Losses {
-        Losses::lost(self.lost) + self.state.losses()
+        Losses::lost(self.lost) + Losses::late(self.late) + self.state.losses()
     }
 
     /// The beat a lap ends on, and the messages that would end it now.

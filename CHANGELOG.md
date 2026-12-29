@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `ClipRecorder::losses` counts as late a message given after `advance` had passed its frame, which is recorded on a later frame than it was played on.
 - `ClipPlayer`: fixed, a stop whose Note Offs could not be sent yet, behind a System Exclusive message part way sent, left the notes sounding if the song then played outside the clip.
 - `ClipRecorder`: records what is played into a clip, on the beats of the song, over a range and, with `every_lap`, over each lap of a loop. `InputState` keeps what the inputs, told apart by `InputId`, set and hold down before it.
 - The docs of `ClipTimeline` give the time it takes to make one as measured now.

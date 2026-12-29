@@ -908,3 +908,40 @@ fn a_loop_taken_away_on_a_wrap_has_wrapped() {
         }
     }
 }
+
+/// A message given after `advance` has passed its frame is recorded where that one took up to, and
+/// counted as late.
+#[test]
+fn a_message_moved_because_it_came_late_is_counted() {
+    let clock = Ump::masked([0x10F8_0000, 0, 0, 0]);
+    let mut recorder = ClipRecorder::new(Beat::ZERO.., &InputState::new()).unwrap();
+    // Nothing is taken before the first `follow`, so nothing is late yet.
+    recorder.advance(frame(1000));
+    recorder.receive(KEYBOARD, frame(100), on(60));
+    recorder.follow(
+        &transport()
+            .with_playback(Playback::Playing {
+                since: frame(0),
+                from: Beat::ZERO,
+            })
+            .unwrap(),
+        frame(0)..frame(2000),
+    );
+    recorder.advance(frame(1000));
+    // Frame 1000 is still to be taken.
+    recorder.receive(KEYBOARD, frame(1000), on(62));
+    assert_eq!(recorder.losses().late, 0);
+
+    recorder.receive(KEYBOARD, frame(900), off(60));
+    // What the recorder never records loses nothing by its time.
+    recorder.receive(KEYBOARD, frame(900), clock);
+    recorder.release_all(PADS, frame(900));
+    assert_eq!(recorder.losses().late, 1);
+    assert_eq!(recorder.losses().lost, 0);
+
+    recorder.advance(frame(2000));
+    assert!(
+        clip(&recorder).contains(&(2.0, off(60))),
+        "moved to frame 1000"
+    );
+}
