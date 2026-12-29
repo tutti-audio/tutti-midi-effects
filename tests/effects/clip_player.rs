@@ -1841,3 +1841,60 @@ fn a_clone_of_a_clip_timeline_shares_its_packets() {
     let second = first.clone();
     assert!(core::ptr::eq(first.packets(), second.packets()));
 }
+
+/// What is sent of [`retuned`] with a note held from beat 2, 8 beats long. The output takes
+/// all for `blocks` blocks and `room` packets of the next one; on the one after, the song stops
+/// and the output takes nothing; then the song plays from beat 16, past the clip, into an output
+/// that takes all.
+fn packets_over_a_stop_and_a_seek_past_the_clip(blocks: u64, room: usize) -> Vec<Ump> {
+    let mut packets = retuned();
+    packets.retain(|&(beat, _)| beat < 2.0);
+    packets.extend([(2.0, on(60)), (7.0, off(60))]);
+    let clip = clip(&packets);
+    let config = at_the_start().with_length(tutti_units::BeatDuration::new(8.0));
+    let inside = playing(stopped(tempo(120.0), MeterMap::default()), 0, 2.0);
+    let stop = stopped(tempo(120.0), MeterMap::default());
+    let past = playing(stop.clone(), (blocks + 2) * BLOCK, 16.0);
+    let mut player = player();
+    let mut out = Vec::new();
+    for n in 0..blocks + 400 {
+        let (transport, mut room) = match n {
+            n if n < blocks => (&inside, usize::MAX),
+            n if n == blocks => (&inside, room),
+            n if n == blocks + 1 => (&stop, 0),
+            _ => (&past, usize::MAX),
+        };
+        let span = Frame::new(n * BLOCK)..Frame::new((n + 1) * BLOCK);
+        player.process(&clip, &config, transport, span, |_, packet| {
+            let taken = room > 0;
+            if taken {
+                room -= 1;
+                out.push(packet);
+            }
+            taken
+        });
+    }
+    out
+}
+
+#[test]
+fn a_stop_that_the_output_refuses_leaves_no_note_hanging_when_the_song_plays_elsewhere() {
+    let count = |out: &[Ump], expected: Ump| {
+        let key = |packet: Ump| packet.words()[0] & 0xFFF0_7F00;
+        out.iter()
+            .filter(|&&packet| key(packet) == key(expected))
+            .count()
+    };
+    let hanging: Vec<(u64, usize)> = (0..12)
+        .flat_map(|blocks| [1, 10, 100].map(|room| (blocks, room)))
+        .filter(|&(blocks, room)| {
+            let out = packets_over_a_stop_and_a_seek_past_the_clip(blocks, room);
+            count(&out, on(60)) > count(&out, off(60))
+        })
+        .collect();
+    assert!(
+        hanging.is_empty(),
+        "note 60 is still sounding 398 blocks after the Stop, while the song plays past the clip; \
+         (blocks taken whole, packets of the next one): {hanging:?}"
+    );
+}
