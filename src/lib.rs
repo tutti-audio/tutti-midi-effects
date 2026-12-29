@@ -37,6 +37,8 @@
 //! - [`NoteRepeat`]: strike them all again at each step.
 //! - [`MidiDelay`]: echo each note, weaker each time.
 //! - [`ClipPlayer`]: play a clip of a song.
+//! - [`ClipRecorder`]: record what is played into a clip, with [`InputState`] for what was set
+//!   before.
 //! - [`ClockOut`]: send the song's beat to other devices.
 //! - [`MtcOut`]: send the song's time code.
 //!
@@ -56,8 +58,9 @@
 //! Messages about one note (pressure, per-note pitch bend and controllers) follow their note. Each
 //! packet keeps its version of MIDI, 1.0 or 2.0.
 //!
-//! After an effect is made it does not allocate, so it can work on the audio thread. It makes no
-//! sound and starts no thread.
+//! After an effect is made it does not allocate, so it can work on the audio thread. A
+//! [`ClipRecorder`] and its [`InputState`] do: they keep what comes, so they work beside the audio
+//! thread. Nothing here makes a sound or starts a thread.
 //!
 //! # Types from other crates
 //!
@@ -94,10 +97,12 @@ mod delay_clock;
 mod effect;
 mod filter;
 mod index;
+mod input_state;
 mod keys;
 mod midi_clip;
 mod mtc_out;
 mod reading;
+mod recorder;
 mod repeat;
 mod schedule;
 mod step;
@@ -114,8 +119,10 @@ pub use clock_out::{ClockCounts, ClockOut};
 pub use delay::{DelaySettings, DelayTiming, MAX_REPEATS, MidiDelay};
 pub use effect::NoteEffect;
 pub use filter::{Kind, MidiFilter, Pass};
+pub use input_state::{InputId, InputState};
 pub use midi_clip::{MidiClipConfig, MidiClipError};
 pub use mtc_out::{MtcCounts, MtcOut};
+pub use recorder::ClipRecorder;
 pub use repeat::{NoteRepeat, RepeatSettings};
 pub use schedule::{Scheduler, SchedulerFull};
 pub use step::{MIN_STEP, Step, StepClock, StepTiming};
@@ -160,6 +167,8 @@ const _: () = {
     shared_between_threads::<ClipTimeline>();
     shared_between_threads::<ClipPlayer>();
     shared_between_threads::<MidiClipConfig>();
+    shared_between_threads::<InputState>();
+    shared_between_threads::<ClipRecorder>();
 };
 
 #[cfg(doctest)]

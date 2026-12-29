@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `ClipRecorder`: records what is played into a clip, on the beats of the song, over a range and, with `every_lap`, over each lap of a loop. `InputState` keeps what the inputs, told apart by `InputId`, set and hold down before it.
+- The docs of `ClipTimeline` give the time it takes to make one as measured now.
 - `MidiClipConfig` holds no notes, and the `serde` feature saves it; the notes are saved as a MIDI Clip File.
 - `ClipTimeline::to_clip`: the notes as a MIDI Clip File, with the config to save beside it, so that the same notes play when it is loaded.
 - `ClipTimeline::end`: the beat of the last packet.

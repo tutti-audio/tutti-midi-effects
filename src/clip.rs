@@ -34,9 +34,11 @@ use crate::reading::default_modes;
 ///
 /// Making one also works out what a player needs to jump in it: the Groups it uses, what its
 /// messages set, and at places along it the status they give. So a jump reads a bounded number of
-/// events, however long the clip is. That allocates, and takes time in proportion to the clip:
-/// on a desktop machine about 0.1 s for 65 536 controller events and 1.7 s for a million. Make a
-/// clip off the audio thread, and a very long one off a thread that draws.
+/// events, however long the clip is. That allocates, and takes time in proportion to the packets,
+/// sorted or not: measured on a release build on an AMD Ryzen 9 9950X, about 25 ms for 65 536
+/// Control Changes and 0.45 s for a million, and about a tenth of that for notes. A slower machine
+/// takes seconds for a million. Make a clip off the audio thread, and a long one off a thread that
+/// draws.
 ///
 /// There is no limit on the packets. Each takes 24 bytes. One that is not a note's takes 8 more, and
 /// the status along the clip up to about 16 for each of those.
@@ -182,7 +184,7 @@ impl ClipTimeline {
 
     /// `packets` in the order of their beats; those of one beat keep their order, so a Note Off
     /// before a Note On of its key stays before it.
-    fn ordered(packets: &[(Beat, Ump)]) -> Result<Self, ClipTimelineError> {
+    pub(crate) fn ordered(packets: &[(Beat, Ump)]) -> Result<Self, ClipTimelineError> {
         if let Some(&(beat, _)) = packets.iter().find(|e| !e.0.get().is_finite()) {
             return Err(ClipTimelineError::NotFinite(beat));
         }

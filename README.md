@@ -8,8 +8,8 @@ MIDI effects without an audio graph: give them packets, read the packets that co
 
 - Transpose, move channels, filter and shape how hard keys feel.
 - Arpeggiate, repeat and echo notes, at your own speed or in time with a song.
-- Play clips, and send clock and time code.
-- No allocation once made, `no_std`, no threads.
+- Play clips and record them, and send clock and time code.
+- Effects do not allocate once made. `no_std`, no threads.
 
 For the same effects as nodes of a graph, see [`tutti-nodes-midi`](https://github.com/tutti-audio/tutti-nodes/tree/main/crates/tutti-nodes-midi).
 

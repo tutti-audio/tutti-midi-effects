@@ -9,7 +9,8 @@ wait or audio graph. An effect that follows the song reads a `Transport` of
 of a graph are
 [tutti-nodes-midi](https://github.com/tutti-audio/tutti-nodes/tree/main/crates/tutti-nodes-midi).
 
-An effect allocates only when it is made. Its other calls may run in an audio callback.
+An effect allocates only when it is made. Its other calls may run in an audio callback. The
+recorder and `InputState` keep what comes, so they allocate and stay off that thread.
 
 ## Checks
 
