@@ -8,8 +8,6 @@ use core::fmt;
 
 use tutti_general_midi::receiver::Modes;
 use tutti_midi_file::{clip, smf};
-use tutti_midi1::channel_voice;
-use tutti_ump::midi2::ChannelVoice;
 use tutti_ump::{Form, Message, Ump};
 use tutti_units::Beat;
 
@@ -28,8 +26,7 @@ use crate::reading::default_modes;
 /// a clip and no jump of the song cuts it. A message the timeline does not end is left as it is.
 ///
 /// A file's timeline is not played as it is, because its packets are a public `Vec`. Nothing keeps
-/// them in the order of their beats, which the player searches, or finite, or few enough to read on
-/// the audio thread after a seek.
+/// them in the order of their beats, which the player searches, or finite.
 ///
 /// To place a clip later in the song, first add the beat it stands at to each packet's beat.
 ///
@@ -37,8 +34,12 @@ use crate::reading::default_modes;
 ///
 /// Making one also works out what a player needs to jump in it: the Groups it uses, what its
 /// messages set, and at places along it the status they give. So a jump reads a bounded number of
-/// events. That allocates, and for a long clip takes time in proportion to it. Make a clip off the
-/// audio thread.
+/// events, however long the clip is. That allocates, and takes time in proportion to the clip:
+/// on a desktop machine about 0.1 s for 65 536 controller events and 1.7 s for a million. Make a
+/// clip off the audio thread, and a very long one off a thread that draws.
+///
+/// There is no limit on the packets. Each takes 24 bytes. One that is not a note's takes 8 more, and
+/// the status along the clip up to about 16 for each of those.
 ///
 /// # Examples
 ///
@@ -62,9 +63,6 @@ use crate::reading::default_modes;
 #[derive(Clone, Default)]
 pub struct ClipTimeline {
     packets: Arc<[(Beat, Ump)]>,
-    /// The places in `packets` of those a chase reads, all but the notes' own: a seek finds
-    /// where to read to by a search of these.
-    chased: Arc<[u32]>,
     /// Whether its Channel Voice messages are of the MIDI 1.0 Protocol, none of 2.0.
     midi1: bool,
     /// Worked out of the packets.
@@ -90,13 +88,6 @@ impl PartialEq for ClipTimeline {
 }
 
 impl ClipTimeline {
-    /// The most packets of one clip.
-    ///
-    /// A seek reads the packets before the new position on the audio thread,
-    /// [`ClipPlayer::CHASE_STEPS`](crate::ClipPlayer::CHASE_STEPS) steps of it a call, so this
-    /// bounds the calls a seek takes.
-    pub const CAPACITY: usize = 1 << 16;
-
     /// Returns the clip worked out for players of `modes`
     /// ([`ClipPlayer::with_modes`](crate::ClipPlayer::with_modes)). It allocates.
     ///
@@ -119,12 +110,7 @@ impl ClipTimeline {
     /// ```
     #[must_use]
     pub fn with_modes(mut self, modes: Modes) -> Self {
-        let read: Vec<Ump> = self
-            .chased
-            .iter()
-            .map(|&place| self.packets[place as usize].1)
-            .collect();
-        self.index = Arc::new(Index::new(&read, modes));
+        self.index = Arc::new(Index::new(&self.packets, modes));
         self
     }
 
@@ -155,7 +141,6 @@ impl ClipTimeline {
     /// use tutti_midi_effects::ClipTimeline;
     ///
     /// assert!(ClipTimeline::default().packets().is_empty());
-    /// assert_eq!(ClipTimeline::CAPACITY, 65_536);
     /// ```
     #[must_use]
     pub fn packets(&self) -> &[(Beat, Ump)] {
@@ -189,10 +174,6 @@ impl ClipTimeline {
         self.packets.last().map_or(Beat::ZERO, |&(beat, _)| beat)
     }
 
-    pub(crate) fn chased(&self) -> &[u32] {
-        &self.chased
-    }
-
     pub(crate) fn index(&self) -> &Index {
         &self.index
     }
@@ -204,9 +185,6 @@ impl ClipTimeline {
     /// `packets` in the order of their beats; those of one beat keep their order, so a Note Off
     /// before a Note On of its key stays before it.
     fn ordered(packets: &[(Beat, Ump)]) -> Result<Self, ClipTimelineError> {
-        if packets.len() > Self::CAPACITY {
-            return Err(ClipTimelineError::TooLong);
-        }
         if let Some(&(beat, _)) = packets.iter().find(|e| !e.0.get().is_finite()) {
             return Err(ClipTimelineError::NotFinite(beat));
         }
@@ -220,20 +198,10 @@ impl ClipTimeline {
         };
         let midi1 = packets.iter().any(|e| protocol(&e.1) == Some(true))
             && !packets.iter().any(|e| protocol(&e.1) == Some(false));
-        let chased: Arc<[u32]> = (0..)
-            .zip(&packets)
-            .filter(|(_, e)| !is_of_a_note(&e.1))
-            .map(|(place, _)| place)
-            .collect();
-        let read: Vec<Ump> = chased
-            .iter()
-            .map(|&place| packets[place as usize].1)
-            .collect();
         Ok(Self {
+            index: Arc::new(Index::new(&packets, default_modes())),
             packets: packets.into(),
-            chased,
             midi1,
-            index: Arc::new(Index::new(&read, default_modes())),
         })
     }
 }
@@ -291,24 +259,6 @@ fn gather_messages(packets: &mut [(Beat, Ump)]) {
     }
 }
 
-/// Whether `packet` is a message that tells a receiver nothing of its status: a Note On, a Note
-/// Off or a MIDI 1.0 Polyphonic Key Pressure.
-fn is_of_a_note(packet: &Ump) -> bool {
-    match packet.decode() {
-        Ok(Message::Midi1ChannelVoice(_, voice)) => matches!(
-            voice,
-            channel_voice::Message::NoteOn { .. }
-                | channel_voice::Message::NoteOff { .. }
-                | channel_voice::Message::PolyphonicKeyPressure { .. }
-        ),
-        Ok(Message::Midi2ChannelVoice(_, voice)) => matches!(
-            voice,
-            ChannelVoice::NoteOn { .. } | ChannelVoice::NoteOff { .. }
-        ),
-        _ => false,
-    }
-}
-
 impl TryFrom<&clip::Timeline> for ClipTimeline {
     type Error = ClipTimelineError;
 
@@ -347,8 +297,6 @@ impl TryFrom<&smf::timeline::Timeline> for ClipTimeline {
 pub enum ClipTimelineError {
     /// A packet's beat is NaN or infinite.
     NotFinite(Beat),
-    /// There are more than [`ClipTimeline::CAPACITY`] packets.
-    TooLong,
 }
 
 impl fmt::Display for ClipTimelineError {
@@ -357,7 +305,6 @@ impl fmt::Display for ClipTimelineError {
             Self::NotFinite(beat) => {
                 write!(f, "a clip packet's beat must be finite, not {}", beat.get())
             }
-            Self::TooLong => write!(f, "a clip holds at most {} packets", ClipTimeline::CAPACITY),
         }
     }
 }

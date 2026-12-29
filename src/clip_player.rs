@@ -137,9 +137,9 @@ use tutti_ump::sender::{Counts, Relay};
 /// refused return of a controller while the transport is stopped.
 ///
 /// [`process`](Self::process) takes a number of steps of the order of the clip's events in the
-/// span. For a chase it reads [`CHASE_STEPS`](Self::CHASE_STEPS) steps and passes over at most 65
-/// 536 events of other Groups, each Group's chase reading only its own. It writes 4 096 packets of
-/// it and the rest of one message. It allocates nothing.
+/// span. For a chase it reads [`CHASE_STEPS`](Self::CHASE_STEPS) steps, each Group's chase reading
+/// only its own events. It writes 4 096 packets of it and the rest of one message. Neither grows
+/// with the clip, however long. It allocates nothing.
 ///
 /// # Examples
 ///
@@ -220,10 +220,9 @@ impl ClipPlayer {
     /// A step is one message of a checkpoint or one event of the clip since that is not a note's.
     /// One that completes a System Exclusive message counts 64.
     ///
-    /// The work of one call for its chases is bounded by counts, whatever the machine: these
-    /// 4 096 steps and the rest of the event that reaches them, at most 65 536 events of other
-    /// Groups passed over, and 4 096 packets written and the rest of the message that reaches
-    /// them.
+    /// The work of one call for its chases is bounded by counts, whatever the machine and the
+    /// clip: these 4 096 steps and the rest of the event that reaches them, and 4 096 packets
+    /// written and the rest of the message that reaches them.
     pub const CHASE_STEPS: usize = 4096;
 
     /// Returns a player that keeps at most `notes` notes sounding. It plays the events of every
@@ -756,7 +755,7 @@ impl ClipPlayer {
                 taken
             });
         }
-        self.chase.played_to(clip, self.cursor);
+        self.chase.played_to(self.cursor);
     }
 }
 

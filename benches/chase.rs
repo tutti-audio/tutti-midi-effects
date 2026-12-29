@@ -3,15 +3,15 @@
 //! common clip (16 Channels with a General MIDI status and no tunings), of 60 000 events over 16
 //! Groups, and of 127 tuning programs with every key retuned. And a whole paced walk of the
 //! receiver a player reads by, with every setting of 16 Channels away from where it starts, and
-//! the walk that returns those to the start before it goes on.
+//! the walk that returns those to the start before it goes on. And the making of a clip.
 //!
 //! Which call that is is found by timing each call of the jump 20 times and taking the least
 //! time of each; the figure is that call's, timed alone.
 //!
-//! On a 32-thread x86-64 Linux machine that had other work, a call takes about 0.06 ms for the
-//! common clip, 0.6 ms for the 16 Groups and 0.7 ms for the tuning programs, against the
-//! 5.3 ms a block of 256 frames lasts at 48 kHz. Each paced walk is some 1 850 packets in one
-//! call, and takes 0.75 ms with the return to the start or without it.
+//! On a 32-thread x86-64 Linux machine that had other work, a call takes about 0.08 ms for the
+//! common clip, 0.8 ms for the 16 Groups, in 60 000 events or in 1 000 000, and 0.8 ms for the
+//! tuning programs, against the 5.3 ms a block of 256 frames lasts at 48 kHz. Each paced walk is
+//! some 1 850 packets in one call, and takes 0.75 ms with the return to the start or without it.
 
 use std::hint::black_box;
 use std::num::NonZeroUsize;
@@ -112,8 +112,9 @@ fn common() -> ClipTimeline {
     clip(packets)
 }
 
-fn many_groups() -> ClipTimeline {
-    let mut packets: Vec<(f64, Ump)> = (0..60_000_u32)
+/// Events over 16 Groups, 60 000 of them from beat 0 on and the others before it.
+fn many_groups(events: u32) -> Vec<(f64, Ump)> {
+    let mut packets: Vec<(f64, Ump)> = (0..events)
         .map(|i| {
             let controller = [1, 7, 10, 11, 64, 71, 74, 91][(i / 32 % 8) as usize];
             let packet = change(
@@ -122,11 +123,14 @@ fn many_groups() -> ClipTimeline {
                 controller,
                 (i % 128) as u8,
             );
-            (f64::from(i) / 9_000.0, packet)
+            (
+                (f64::from(i) - f64::from(events - 60_000)) / 9_000.0,
+                packet,
+            )
         })
         .collect();
     packets.push((NOTE_AT, note()));
-    clip(packets)
+    packets
 }
 
 fn tunings() -> ClipTimeline {
@@ -229,7 +233,13 @@ fn chase(c: &mut Criterion) {
     group.sample_size(20);
     let cases = [
         ("a common clip", common(), 8),
-        ("60 000 events over 16 Groups", many_groups(), 16),
+        (
+            "60 000 events over 16 Groups",
+            clip(many_groups(60_000)),
+            16,
+        ),
+        ("65 536 events", clip(many_groups(65_536)), 16),
+        ("1 000 000 events", clip(many_groups(1_000_000)), 16),
         ("127 tuning programs", tunings(), 40),
     ];
     for (name, clip, calls) in cases {
@@ -394,5 +404,22 @@ fn playing(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, chase, paced, playing);
+/// Making a clip, off the audio thread.
+fn making(c: &mut Criterion) {
+    let mut group = c.benchmark_group("making a clip");
+    group.sample_size(10);
+    for events in [65_536, 1_000_000] {
+        let mut timeline = Timeline::default();
+        timeline.packets = many_groups(events)
+            .into_iter()
+            .map(|(beat, packet)| (Beat::new(beat), packet))
+            .collect();
+        group.bench_function(format!("{events} events"), |bencher| {
+            bencher.iter(|| ClipTimeline::try_from(black_box(&timeline)).expect("a clip"));
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, chase, paced, playing, making);
 criterion_main!(benches);

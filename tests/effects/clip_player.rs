@@ -534,12 +534,6 @@ fn a_clip_is_in_the_order_of_its_beats_and_refuses_what_is_no_beat() {
         ClipTimeline::try_from(&timeline([(f64::INFINITY, on(60))])),
         Err(ClipTimelineError::NotFinite(_))
     ));
-    let many = |count| ClipTimeline::try_from(&timeline((0..count).map(|_| (0.0, on(60)))));
-    assert!(many(ClipTimeline::CAPACITY).is_ok());
-    assert_eq!(
-        many(ClipTimeline::CAPACITY + 1),
-        Err(ClipTimelineError::TooLong)
-    );
 }
 
 #[test]

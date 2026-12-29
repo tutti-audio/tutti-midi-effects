@@ -16,11 +16,6 @@ use crate::clip::ClipTimeline;
 use crate::index::place;
 use crate::reading::{GROUPS, Reading, config};
 
-/// The events of other Groups one call passes over while it reads the chases of the Groups. It
-/// is past what 16 Groups pass between two checkpoints 4 096 steps apart, so only a clip whose
-/// checkpoints are farther apart meets it.
-const PASSED: usize = 1 << 16;
-
 /// The packets of a chase one call writes.
 const PACKETS: usize = 4096;
 
@@ -29,19 +24,15 @@ const PACKETS: usize = 4096;
 pub(crate) struct Budget {
     /// The steps the receiver that reads may still take.
     steps: usize,
-    /// The events of other Groups that may still be passed over.
-    passes: usize,
     /// The packets that may still be written.
     writes: usize,
 }
 
 impl Budget {
-    /// What one call may read, `steps` and [`PASSED`] events passed over, and write,
-    /// [`PACKETS`].
+    /// What one call may read, `steps`, and write, [`PACKETS`].
     pub(crate) const fn for_call(steps: usize) -> Self {
         Self {
             steps,
-            passes: PASSED,
             writes: PACKETS,
         }
     }
@@ -66,7 +57,7 @@ struct Loaded {
     applied: usize,
     /// Whether all of the checkpoint is.
     restored: bool,
-    /// How many of the clip's chased events are.
+    /// How many of the Group's events in the clip that a chase reads are.
     read: usize,
 }
 
@@ -95,7 +86,7 @@ enum Pass {
 #[derive(Clone, Copy)]
 struct Job {
     pass: Pass,
-    /// How many of the clip's chased events are before the position.
+    /// The clip's first event that is not before the position.
     end: usize,
     /// Bit `g`: Group `g` is yet to be walked in this pass.
     next: u16,
@@ -121,7 +112,7 @@ pub(crate) struct Chase {
     sounding: u16,
     /// Bit `g`: it may have been sent a tuning program of Group `g`.
     tuned: u16,
-    /// How many chased events are before the clip's next event.
+    /// The clip's next event.
     played: usize,
     loaded: Option<Loaded>,
     job: Option<Job>,
@@ -238,7 +229,7 @@ impl Chase {
         self.progress() == Progress::Settings
             && self
                 .job
-                .is_some_and(|job| job.end == chased_before(clip, cursor))
+                .is_some_and(|job| chases_the_same(clip, job.end, cursor))
     }
 
     /// Starts the chase of the position before event `cursor` of `clip`, or goes on with the
@@ -247,12 +238,11 @@ impl Chase {
         if self.resumes(clip, cursor) {
             return;
         }
-        let end = chased_before(clip, cursor);
         self.tuned |= clip.index().tuned;
-        self.played = end;
+        self.played = cursor;
         self.replace_job(Some(Job {
             pass: Pass::Lift,
-            end,
+            end: cursor,
             next: self.sounding,
         }));
     }
@@ -273,8 +263,8 @@ impl Chase {
     }
 
     /// Says that the clip's events up to `cursor` went out.
-    pub(crate) fn played_to(&mut self, clip: &ClipTimeline, cursor: usize) {
-        self.played = chased_before(clip, cursor);
+    pub(crate) fn played_to(&mut self, cursor: usize) {
+        self.played = cursor;
     }
 
     pub(crate) fn progress(&self) -> Progress {
@@ -508,28 +498,36 @@ impl Chase {
         flow.map_or(true, |flow| flow.is_continue())
     }
 
-    /// Brings the receiver to Group `group`'s state after `end` chased events: from the
+    /// Brings the receiver to Group `group`'s state before event `next` of the clip: from the
     /// checkpoint before, or on from where it is when that is nearer. Returns whether it is
     /// there.
-    fn load(&mut self, clip: &ClipTimeline, group: usize, end: usize, budget: &mut Budget) -> bool {
+    fn load(
+        &mut self,
+        clip: &ClipTimeline,
+        group: usize,
+        next: usize,
+        budget: &mut Budget,
+    ) -> bool {
         let index = clip.index();
         let uses = index.groups & (1 << group) != 0;
+        let chased = index.chased(group);
+        // How many of the Group's events are before `next`.
+        let end = chased.partition_point(|&place| place < next);
         // Checkpoints read in other modes are not what this receiver would have: the clip is
         // read from its start.
         let checkpoint = if uses && index.modes == self.made.1 {
             index
                 .checkpoints
-                .partition_point(|checkpoint| checkpoint.read <= end)
+                .partition_point(|checkpoint| checkpoint.next <= next)
                 .checked_sub(1)
         } else {
             None
         };
         let state = checkpoint.and_then(|at| {
             let checkpoint = index.checkpoints.get(at)?;
-            let state = checkpoint.groups.get(place(index.groups, group))?;
-            Some((checkpoint.read, state))
+            checkpoint.groups.get(place(index.groups, group))
         });
-        let from = state.map_or(0, |(read, _)| read);
+        let from = state.map_or(0, |state| state.read);
         let goes_on = self.loaded.filter(|loaded| {
             loaded.group == group
                 && loaded.read <= end
@@ -553,7 +551,7 @@ impl Chase {
             }
         };
         if !loaded.restored {
-            if let Some((_, state)) = state {
+            if let Some(state) = state {
                 while budget.steps > 0
                     && let Some(&packet) = state.packets.get(loaded.applied)
                 {
@@ -568,24 +566,14 @@ impl Chase {
                 loaded.restored = true;
             }
         }
-        if !uses {
-            loaded.read = end;
-        }
-        let chased = clip.chased();
-        while loaded.restored && loaded.read < end && budget.steps > 0 && budget.passes > 0 {
-            let Some(&at) = chased.get(loaded.read) else {
-                break;
-            };
-            let packet = clip.packets()[at as usize].1;
-            // Another Group's is only passed over.
-            if packet
-                .group()
-                .is_some_and(|of| usize::from(of.get()) == group)
-            {
-                budget.steps = budget.steps.saturating_sub(self.reading.feed(packet).steps);
-            } else {
-                budget.passes -= 1;
-            }
+        while loaded.restored
+            && loaded.read < end
+            && budget.steps > 0
+            && let Some(&(_, packet)) = chased
+                .get(loaded.read)
+                .and_then(|&place| clip.packets().get(place))
+        {
+            budget.steps = budget.steps.saturating_sub(self.reading.feed(packet).steps);
             loaded.read += 1;
         }
         self.loaded = Some(loaded);
@@ -636,7 +624,14 @@ fn emitter<'a>(
     }
 }
 
-fn chased_before(clip: &ClipTimeline, cursor: usize) -> usize {
-    clip.chased()
-        .partition_point(|&place| (place as usize) < cursor)
+/// Whether a chase of the position before event `one` of `clip` reads the same events as one
+/// before event `other`: only notes are between the two.
+fn chases_the_same(clip: &ClipTimeline, one: usize, other: usize) -> bool {
+    let (first, last) = (one.min(other), one.max(other));
+    (0..GROUPS).all(|group| {
+        let chased = clip.index().chased(group);
+        chased
+            .get(chased.partition_point(|&place| place < first))
+            .is_none_or(|&place| place >= last)
+    })
 }

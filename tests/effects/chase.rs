@@ -539,10 +539,10 @@ fn a_tuning_is_chased_when_there_is_room_for_its_bank() {
 }
 
 #[test]
-fn a_call_passes_over_a_bounded_number_of_other_groups_events() {
+fn a_chase_reads_none_of_another_groups_events() {
     // A System Exclusive message of Group 0 that never ends, so the clip has no checkpoint:
     // every Group's chase reads from the start. The 60 000 events are Group 15's, and Groups 1
-    // to 14 have one each, so 15 Groups pass over 900 000 events of another.
+    // to 14 have one each.
     let start = sysex7::Packet::new(Form::Start, &[0x7E, 0x7F]).unwrap();
     let mut packets = vec![(0.0, Ump::from(Message::SysEx7(Group::MIN, start)))];
     packets.extend((1..15).map(|group| (0.0, change(address(group, 0), 7, 40))));
@@ -557,9 +557,8 @@ fn a_call_passes_over_a_bounded_number_of_other_groups_events() {
     let out = with_room(&mut player(), &clip, &sought, jump..jump + 40 * 256);
     let note = out.iter().find(|s| s.1 == on(60)).unwrap().0;
     let call = (note - jump) / 256;
-    // Group 15 reads its own in 15 calls of 4 096 steps; the others' passing over takes 14
-    // calls of 65 536 events before them.
-    assert!((27..=30).contains(&call), "the note came in call {call}");
+    // 60 000 events are 14.6 calls of 4 096 steps, and the few of the others are in the first.
+    assert_eq!(call, 14, "the call the note came in");
 }
 
 /// A System Reset in a clip puts what reads it at its defaults (MIDI 1.0, System Real Time): a
@@ -593,4 +592,28 @@ fn a_system_reset_in_a_clip_is_chased() {
         256,
     );
     assert!(out.contains(&(played, volume)), "{out:?}");
+}
+
+/// A jump near the end of a long clip has its note on its frame: what it reads does not grow with
+/// the clip.
+#[test]
+fn a_jump_in_a_clip_of_200_000_events_is_done_in_its_call() {
+    let events = 200_000;
+    let mut packets: Vec<(f64, Ump)> = (0..events)
+        .map(|i| {
+            let packet = change(address((i % 16) as u8, 0), 7, (i / 16 % 128) as u8);
+            (f64::from(i) / 1_000.0, packet)
+        })
+        .collect();
+    packets.push((200.5, on(60)));
+    let clip = clip(&packets);
+    let jump = 512;
+    let [_, (_, sought)] = seek(jump, 200.5);
+    let out = with_room(&mut player(), &clip, &sought, jump..jump + 256);
+    assert_eq!(out.last(), Some(&(jump + 1, on(60))));
+    // The volume of each Group is that of its last event, 12 499 of 12 500.
+    for group in 0..16 {
+        let volume = change(address(group, 0), 7, (12_499 % 128) as u8);
+        assert!(out.iter().any(|sent| sent.1 == volume), "Group {group}");
+    }
 }
