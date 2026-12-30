@@ -1,6 +1,6 @@
 //! [`InputState`]: what the inputs of a player have set and hold down.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use tutti_midi1::U7;
@@ -52,7 +52,8 @@ pub struct InputId(pub u32);
 /// receiver of all of them has it. So are the bank and the program: where two keyboards on one
 /// Channel choose sounds in turn, the instrument plays both with the sound chosen last, and that
 /// is what is said ahead, also once the keyboard that chose it is let go. A Bank Select of one and
-/// then a Program Change of the other give that program of that bank.
+/// then a Program Change of the other give that program of that bank. What is set for a single note
+/// is the note's in the same way.
 ///
 /// A System Reset and a General MIDI System On or Off forget what was set in their Group, the
 /// General MIDI message also when it comes in several packets. Other System Exclusive settings, such
@@ -157,10 +158,14 @@ struct Key {
 }
 
 impl Key {
-    /// The key of `subject`, set by `source`. A Channel has one bank and one program whichever
-    /// input chooses them, so theirs do not tell the inputs apart.
+    /// The key of `subject`, set by `source`. A Channel has one bank and one program, and each
+    /// of its notes one value of each kind, whichever input sets them, so theirs do not tell the
+    /// inputs apart.
     fn new(source: InputId, group: u8, channel: u8, subject: Subject) -> Self {
-        let is_of_the_channel = matches!(subject, Subject::Controller(0 | 32) | Subject::Program);
+        let is_of_the_channel = matches!(
+            subject,
+            Subject::Controller(0 | 32) | Subject::Program | Subject::PerNote { .. }
+        );
         Self {
             source: if is_of_the_channel {
                 InputId(0)
@@ -1034,7 +1039,8 @@ impl InputState {
     pub(crate) fn settings(&self) -> Vec<Ump> {
         // What was set for a note that is down follows its Note On (`per_note`).
         let mut set = self.in_order(|subject| !matches!(subject, Subject::Note(_)));
-        set.retain(|(key, _)| !self.is_of_a_note_down(key));
+        let down = self.keys_down();
+        set.retain(|(key, _)| !is_of_a_note_down(&down, key));
         let mut packets: Vec<Ump> = set.iter().flat_map(|(_, setting)| setting.said()).collect();
         // A program above brought the bank it took with it: the bank selected now comes after.
         let programmed = |of: &Key| {
@@ -1063,27 +1069,23 @@ impl InputState {
             .collect()
     }
 
-    /// Whether `of` is something set for a single note that its input holds down.
-    fn is_of_a_note_down(&self, of: &Key) -> bool {
-        let Subject::PerNote { note, value } = of.subject else {
-            return false;
-        };
-        // A reset goes ahead of every Note On, so that it takes away no value set after it.
-        if value == PerNoteValue::Reset {
-            return false;
-        }
-        self.set.contains_key(&Key {
-            subject: Subject::Note(note),
-            ..*of
+    /// The Group, Channel and number of each key that is down.
+    fn keys_down(&self) -> BTreeSet<(u8, u8, u8)> {
+        let keys = self.set.keys();
+        keys.filter_map(|key| match key.subject {
+            Subject::Note(note) => Some((key.group, key.channel, note)),
+            _ => None,
         })
+        .collect()
     }
 
     /// What was set for single notes among those that are down.
     pub(crate) fn per_note(&self) -> Vec<Ump> {
         let per_note = self.in_order(|subject| matches!(subject, Subject::PerNote { .. }));
+        let down = self.keys_down();
         per_note
             .into_iter()
-            .filter(|(key, _)| self.is_of_a_note_down(key))
+            .filter(|(key, _)| is_of_a_note_down(&down, key))
             .map(|(_, setting)| setting.last())
             .collect()
     }
@@ -1115,6 +1117,15 @@ impl InputState {
             })
             .collect()
     }
+}
+
+/// Whether `of` is something set for a single note that one of the keys `down` sounds.
+fn is_of_a_note_down(down: &BTreeSet<(u8, u8, u8)>, of: &Key) -> bool {
+    let Subject::PerNote { note, value } = of.subject else {
+        return false;
+    };
+    // A reset goes ahead of every Note On, so that it takes away no value set after it.
+    value != PerNoteValue::Reset && down.contains(&(of.group, of.channel, note))
 }
 
 /// How many more Data Increments than Decrements `setting` has, which is one of them.

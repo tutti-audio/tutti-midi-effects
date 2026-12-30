@@ -140,13 +140,15 @@ fn what_is_said_ahead_brings_a_receiver_where_everything_did() {
         Modes::default(),
     ];
     let mut random = Random(0x5EED);
-    for round in 0..4000 {
+    let mut input = Random(0x1A9);
+    // Once from one keyboard, and once from two that play in turn.
+    for (round, inputs) in (0..4000).flat_map(|round| [(round, 1), (round, 2)]) {
         let packets: Vec<Ump> = (0..random.below(40) + 1)
             .flat_map(|_| messages(&mut random))
             .collect();
         let mut state = InputState::new();
         for &packet in &packets {
-            state.receive(InputId(0), packet);
+            state.receive(InputId(input.below(inputs) as u32), packet);
         }
         let said = said_ahead(&state);
         // And what a program and a value that come next make of it: the bank and the parameter
@@ -278,6 +280,18 @@ fn two_inputs_choose_the_bank_and_program_of_one_channel() {
             );
         }
     }
+}
+
+/// A note has one value of each kind, so the later one holds whichever input set it.
+#[test]
+fn a_value_of_a_note_is_the_notes_whichever_input_set_it() {
+    let strike = Ump::masked([0x4090_3C00, 0x8000_0000, 0, 0]);
+    let bend = |value: u32| Ump::masked([0x4060_3C00, value, 0, 0]);
+    let mut state = InputState::new();
+    state.receive(InputId(0), strike);
+    state.receive(InputId(0), bend(0xA000_0000));
+    state.receive(InputId(1), bend(0x2000_0000));
+    assert_eq!(said_ahead(&state), [strike, bend(0x2000_0000)]);
 }
 
 /// Data increments and relative controllers have one place for each parameter, and no number of
