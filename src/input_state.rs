@@ -795,6 +795,18 @@ impl InputState {
                     selection.halves = [[Some(msb), Some(lsb)], [None, None]];
                     selection.is_assignable = false;
                 }
+                // It puts poly pressure at 0, also that of keys that are down, which would
+                // otherwise follow their Note Ons again.
+                self.set.retain(|of, _| {
+                    let is_pressure = matches!(
+                        of.subject,
+                        Subject::PerNote {
+                            value: PerNoteValue::Pressure,
+                            ..
+                        }
+                    );
+                    (of.group, of.channel) != channel_key || !is_pressure
+                });
                 self.keep(key(Subject::Controller(controller)), &[packet]);
             }
             _ => self.keep(key(Subject::Controller(controller)), &[packet]),

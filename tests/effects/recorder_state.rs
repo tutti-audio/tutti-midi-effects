@@ -481,3 +481,14 @@ fn a_value_of_a_note_stays_when_its_input_is_let_go() {
     let said = said_ahead(&state);
     assert!(!said.contains(&bend), "{said:08X?}");
 }
+
+/// Reset All Controllers puts poly pressure at 0 (RP-015), so none follows a key that is down.
+#[test]
+fn poly_pressure_from_before_a_reset_all_controllers_is_not_said_again() {
+    let strike = Ump::masked([0x2090_3C64, 0, 0, 0]);
+    let pressure = Ump::masked([0x20A0_3C50, 0, 0, 0]);
+    let said = said_after(&[strike, pressure, control(121, 0)]);
+    assert!(!said.contains(&pressure), "{said:08X?}");
+    let said = said_after(&[strike, control(121, 0), pressure]);
+    assert!(said.contains(&pressure), "{said:08X?}");
+}
