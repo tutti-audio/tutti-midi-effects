@@ -884,21 +884,23 @@ impl ClipRecorder {
     }
 
     /// Ends the recording where it has got to: the frame the last [`advance`](Self::advance) took
-    /// it up to. Call it before you drop a recorder that is not [finished](Self::is_finished), so
-    /// that what is drawn from [`try_next`](Self::try_next) has no key or pedal left down.
+    /// it up to. Call it before you drop a recorder that is not [finished](Self::is_finished), and
+    /// then read [`try_next`](Self::try_next) to its end, so that what is drawn from it has no key
+    /// or pedal left down.
     ///
     /// The lap being recorded ends on the beat the song has reached there, and its keys and pedals
     /// are let go on it, in `try_next` as in the clip. The clip and the takes are those that
     /// [`to_clip`](Self::to_clip) and [`to_takes`](Self::to_takes) give just before the call. What
     /// waits for a later `advance` is left out, and from then on the recorder takes nothing.
     ///
-    /// - On a finished recorder, one finished by this call too, it does nothing.
+    /// - Calling it again, or on a finished recorder, does nothing.
     /// - Before the song came to the range, the recording is over with nothing in it.
     /// - On the frame a loop wraps, the lap ends on the loop's end and no next one begins.
     /// - A key that would be the next lap's [early downbeat](Self::EARLY_DOWNBEAT) stays where it
     ///   was struck, short, as there is no next lap.
     ///
-    /// To take all that was played first, call `advance` with the frame the song has reached.
+    /// To take all that was played before now, first call `advance` with the frame the song has
+    /// reached. A message on that frame itself is left out.
     ///
     /// # Examples
     ///
