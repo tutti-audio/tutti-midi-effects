@@ -7,7 +7,7 @@ use tutti_midi1::U7;
 use tutti_midi1::channel_voice as midi1;
 use tutti_midi1::control_change::ControllerNumber;
 use tutti_midi1::system::{self, RealTime};
-use tutti_ump::midi2::{ChannelVoice, ControlValue};
+use tutti_ump::midi2::{ChannelVoice, ControlValue, PerNoteManagement};
 use tutti_ump::reserved::MaybeReserved;
 use tutti_ump::{Address, Message, MessageType, Ump};
 use tutti_units::Losses;
@@ -148,6 +148,8 @@ enum PerNoteValue {
     Assignable(u8),
     PitchBend,
     Pressure,
+    /// A Per-Note Management message that put the note's values back.
+    Reset,
 }
 
 /// The most messages of one thing: the two that select a bank, a program that takes it, and
@@ -537,6 +539,11 @@ impl InputState {
                             || !matches!(of.subject, Subject::PerNote { note: of, .. }
                                 if of == note.get())
                     });
+                    // Said ahead for an instrument that has values of its own for the note,
+                    // and without the flag that detaches a note that sounds.
+                    let reset = PerNoteManagement::Reset.voice(note);
+                    let reset = Ump::from(Message::midi2(to, reset));
+                    self.keep_per_note(key, note.get(), PerNoteValue::Reset, reset);
                 }
                 ChannelVoice::RegisteredController { controller, value } => {
                     let number = (false, controller.bank().get(), controller.index().get());
@@ -1000,9 +1007,13 @@ impl InputState {
 
     /// Whether `of` is something set for a single note that its input holds down.
     fn is_of_a_note_down(&self, of: &Key) -> bool {
-        let Subject::PerNote { note, .. } = of.subject else {
+        let Subject::PerNote { note, value } = of.subject else {
             return false;
         };
+        // A reset goes ahead of every Note On, so that it takes away no value set after it.
+        if value == PerNoteValue::Reset {
+            return false;
+        }
         self.set.contains_key(&Key {
             subject: Subject::Note(note),
             ..*of

@@ -482,6 +482,18 @@ fn a_value_of_a_note_stays_when_its_input_is_let_go() {
     assert!(!said.contains(&bend), "{said:08X?}");
 }
 
+/// An instrument may have values of its own for a note, which the reset takes away.
+#[test]
+fn a_per_note_management_reset_is_said_ahead() {
+    let reset = Ump::masked([0x40F0_3C01, 0, 0, 0]);
+    let detach_and_reset = Ump::masked([0x40F0_3C03, 0, 0, 0]);
+    let bend = Ump::masked([0x4060_3C00, 0xA000_0000, 0, 0]);
+    assert_eq!(said_after(&[reset]), [reset]);
+    assert_eq!(said_after(&[detach_and_reset]), [reset]);
+    assert_eq!(said_after(&[bend, reset]), [reset]);
+    assert_eq!(said_after(&[reset, bend]), [reset, bend]);
+}
+
 /// Reset All Controllers puts poly pressure at 0 (RP-015), so none follows a key that is down.
 #[test]
 fn poly_pressure_from_before_a_reset_all_controllers_is_not_said_again() {
