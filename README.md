@@ -11,6 +11,8 @@ MIDI effects without an audio graph: give them packets, read the packets that co
 - Play clips and record them, and send clock and time code.
 - Effects do not allocate once made. `no_std`, no threads.
 
+This repository also has [`tutti-voice-allocation`](https://github.com/tutti-audio/tutti-midi-effects/tree/main/crates/tutti-voice-allocation), a crate of its own that decides which voices a synthesizer or sampler starts, releases and steals for each message.
+
 For the same effects as nodes of a graph, see [`tutti-nodes-midi`](https://github.com/tutti-audio/tutti-nodes/tree/main/crates/tutti-nodes-midi).
 
 ## Example

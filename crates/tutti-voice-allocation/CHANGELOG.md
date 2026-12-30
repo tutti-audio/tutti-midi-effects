@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The crate is in the repository tutti-midi-effects, moved from tutti-nodes with its history. Its code and its API are unchanged.
 - A glide takes its time from the settings as they act: a Portamento Time that a Controller Destination Setting routes glides as at the channel's start.
 - After a `translate` that gives `None`, `changes` says what that part of a sequence changed, and the next message's changes do not.
 - `VoiceAllocator::acting_channel` gives a channel's settings as they act, a routed controller and its LSB at their start.

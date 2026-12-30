@@ -647,6 +647,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "tutti-midi-ci-profiles"
+version = "0.1.0"
+source = "git+https://github.com/tutti-audio/tutti-midi-spec?rev=c6425e6bbc525d5c8528a6f0a3ff0339cd94ae9d#c6425e6bbc525d5c8528a6f0a3ff0339cd94ae9d"
+dependencies = [
+ "thiserror",
+ "tutti-general-midi",
+ "tutti-midi-ci",
+ "tutti-midi-derive",
+ "tutti-midi-receiver",
+ "tutti-midi-set",
+ "tutti-midi1",
+ "tutti-mpe",
+ "tutti-ump",
+ "tutti-units",
+ "tutti-universal-sysex",
+]
+
+[[package]]
 name = "tutti-midi-derive"
 version = "0.1.0"
 source = "git+https://github.com/tutti-audio/tutti-midi-spec?rev=c6425e6bbc525d5c8528a6f0a3ff0339cd94ae9d#c6425e6bbc525d5c8528a6f0a3ff0339cd94ae9d"
@@ -738,6 +756,8 @@ source = "git+https://github.com/tutti-audio/tutti-midi-spec?rev=c6425e6bbc525d5
 dependencies = [
  "serde",
  "thiserror",
+ "tutti-midi-receiver",
+ "tutti-midi-set",
  "tutti-midi1",
  "tutti-ump",
  "tutti-units",
@@ -753,6 +773,19 @@ dependencies = [
  "thiserror",
  "tutti-units",
 ]
+
+[[package]]
+name = "tutti-rt-lock"
+version = "0.1.0"
+source = "git+https://github.com/tutti-audio/tutti-rt?rev=18736bd31ae2ab1968f876f7a338f944712b69c8#18736bd31ae2ab1968f876f7a338f944712b69c8"
+dependencies = [
+ "tutti-rt-scope",
+]
+
+[[package]]
+name = "tutti-rt-scope"
+version = "0.1.0"
+source = "git+https://github.com/tutti-audio/tutti-rt?rev=18736bd31ae2ab1968f876f7a338f944712b69c8#18736bd31ae2ab1968f876f7a338f944712b69c8"
 
 [[package]]
 name = "tutti-tempo"
@@ -833,6 +866,25 @@ dependencies = [
  "tutti-music",
  "tutti-ump",
  "tutti-units",
+]
+
+[[package]]
+name = "tutti-voice-allocation"
+version = "0.1.0"
+dependencies = [
+ "assert_no_alloc",
+ "serde",
+ "serde_json",
+ "tutti-general-midi",
+ "tutti-midi-ci-profiles",
+ "tutti-midi-receiver",
+ "tutti-midi-set",
+ "tutti-midi1",
+ "tutti-mpe",
+ "tutti-rt-lock",
+ "tutti-ump",
+ "tutti-units",
+ "tutti-universal-sysex",
 ]
 
 [[package]]
