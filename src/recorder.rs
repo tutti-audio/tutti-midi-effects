@@ -55,6 +55,7 @@ use crate::{ClipTimeline, MidiClipConfig};
 /// | a key let go before the wrap | its notes where they were, however short |
 /// | an input is let go ([`release_all`](Self::release_all)) | its Note Offs and lifted pedals there; the others go on |
 /// | the song stops or is moved, between two laps too | the recording ends there |
+/// | you end it ([`finish`](Self::finish)) | the recording ends where [`advance`](Self::advance) has taken it |
 ///
 /// A recording whose song has not come to the range yet waits for it, over stops and moves.
 ///
@@ -446,14 +447,15 @@ impl ClipRecorder {
                         && loops
                         && matches!(end, PassEnd::Looped | PassEnd::Reached);
                     if !goes_on {
-                        self.finish();
+                        self.end_recording();
                     }
                 }
             }
         }
     }
 
-    fn finish(&mut self) {
+    /// Takes nothing more.
+    fn end_recording(&mut self) {
         self.is_finished = true;
         self.inputs.clear();
         self.passes.clear();
@@ -879,6 +881,53 @@ impl ClipRecorder {
             }
             self.read = (at + 1, 0);
         }
+    }
+
+    /// Ends the recording where it has got to: the frame the last [`advance`](Self::advance) took
+    /// it up to. Call it before you drop a recorder that is not [finished](Self::is_finished), so
+    /// that what is drawn from [`try_next`](Self::try_next) has no key or pedal left down.
+    ///
+    /// The lap being recorded ends on the beat the song has reached there, and its keys and pedals
+    /// are let go on it, in `try_next` as in the clip. The clip and the takes are those that
+    /// [`to_clip`](Self::to_clip) and [`to_takes`](Self::to_takes) give just before the call. What
+    /// waits for a later `advance` is left out, and from then on the recorder takes nothing.
+    ///
+    /// - On a finished recorder, one finished by this call too, it does nothing.
+    /// - Before the song came to the range, the recording is over with nothing in it.
+    /// - On the frame a loop wraps, the lap ends on the loop's end and no next one begins.
+    /// - A key that would be the next lap's [early downbeat](Self::EARLY_DOWNBEAT) stays where it
+    ///   was struck, short, as there is no next lap.
+    ///
+    /// To take all that was played first, call `advance` with the frame the song has reached.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tutti_midi_effects::{ClipRecorder, InputState};
+    /// use tutti_units::Beat;
+    ///
+    /// let range = Beat::ZERO..;
+    /// let mut recorder = ClipRecorder::new(range, &InputState::new()).ok_or("an empty range")?;
+    /// recorder.finish();
+    /// assert!(recorder.is_finished());
+    /// # Ok::<(), &str>(())
+    /// ```
+    pub fn finish(&mut self) {
+        if self.is_finished {
+            return;
+        }
+        if let Some(lap) = self.laps.last()
+            && lap.last.is_none()
+        {
+            let (last, ends) = self.closing(lap);
+            if let Some(lap) = self.laps.last_mut() {
+                lap.items
+                    .extend(ends.into_iter().map(|packet| Item::new(last, packet)));
+                lap.last = Some(last);
+            }
+        }
+        self.recording = None;
+        self.end_recording();
     }
 
     /// Returns whether the recording is over: nothing more will be recorded.
