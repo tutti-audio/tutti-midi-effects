@@ -3,8 +3,15 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use tutti_ump::{MessageType, Ump};
+use tutti_midi1::U7;
+use tutti_midi1::channel_voice as midi1;
+use tutti_midi1::control_change::ControllerNumber;
+use tutti_midi1::system::{self, RealTime};
+use tutti_ump::midi2::{ChannelVoice, ControlValue};
+use tutti_ump::reserved::MaybeReserved;
+use tutti_ump::{Address, Message, MessageType, Ump};
 use tutti_units::Losses;
+use tutti_universal_sysex::universal::{self, NonRealTime, Packet, Universal};
 
 /// Which input a message came from: a keyboard, or anything else that plays.
 ///
@@ -44,8 +51,12 @@ pub struct InputId(pub u32);
 /// The parameter that data entry goes to is one for each Channel, whichever input chose it, as a
 /// receiver of all of them has it.
 ///
-/// A System Reset and a General MIDI System On forget what was set in their Group. Other System
-/// Exclusive settings, such as a tuning or the master volume, are not kept.
+/// A System Reset and a General MIDI System On or Off forget what was set in their Group, the
+/// General MIDI message also when it comes in several packets. Other System Exclusive settings, such
+/// as a tuning or the master volume, are not kept.
+///
+/// A clone does not have a System Exclusive message that is part way through: its remaining packets
+/// mean nothing to the clone.
 ///
 /// # Examples
 ///
@@ -59,7 +70,7 @@ pub struct InputId(pub u32);
 /// state.receive(InputId(0), pedal);
 /// assert_eq!(state.losses().lost, 0);
 /// ```
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct InputState {
     /// The last message of each thing that is set, and of each key that is down.
     set: BTreeMap<Key, Setting>,
@@ -68,6 +79,22 @@ pub struct InputState {
     /// How many messages were kept: each has its number, which gives their order.
     count: u64,
     lost: u64,
+    /// The System Exclusive message of each input and Group that is part way through.
+    partial_messages: BTreeMap<(InputId, u8), universal::Reader>,
+}
+
+impl Clone for InputState {
+    /// Copies what is set. A [`Reader`](universal::Reader) cannot be copied, so a message that
+    /// is part way through is not in the copy.
+    fn clone(&self) -> Self {
+        Self {
+            set: self.set.clone(),
+            selections: self.selections.clone(),
+            count: self.count,
+            lost: self.lost,
+            partial_messages: BTreeMap::new(),
+        }
+    }
 }
 
 /// What a message sets: a later message with the same key says it anew.
@@ -108,9 +135,19 @@ enum Subject {
     Note(u8),
     PerNote {
         note: u8,
-        status: u8,
-        index: u8,
+        value: PerNoteValue,
     },
+}
+
+/// Which of the values that a single note has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PerNoteValue {
+    /// A registered per-note controller, by its number.
+    Registered(u8),
+    /// An assignable per-note controller, by its number.
+    Assignable(u8),
+    PitchBend,
+    Pressure,
 }
 
 /// The most messages of one thing: the two that select a bank, a program that takes it, and
@@ -166,10 +203,9 @@ impl Selection {
         ordered.into_iter().flatten().flatten()
     }
 
-    /// Takes a Control Change that selects half of a parameter's number.
-    fn select(&mut self, packet: Ump) {
+    /// Takes `packet`, the Control Change `controller` that selects half of a parameter's number.
+    fn select(&mut self, controller: u8, packet: Ump) {
         // 99 and 98 are assignable, 101 and 100 registered.
-        let controller = index(packet);
         self.is_assignable = controller < 100;
         let half = usize::from(controller == 98 || controller == 100);
         self.halves[usize::from(self.is_assignable)][half] = Some(packet);
@@ -178,7 +214,10 @@ impl Selection {
     /// The number of the parameter selected, in its two halves: 127 where none was given.
     fn parameter(&self) -> (u8, u8) {
         let [msb, lsb] = self.halves[usize::from(self.is_assignable)];
-        let number = |half: Option<Ump>| half.map_or(127, value_7);
+        let number = |half: Option<Ump>| {
+            half.and_then(control_change)
+                .map_or(127, |(_, _, value)| value)
+        };
         (number(msb), number(lsb))
     }
 }
@@ -190,79 +229,85 @@ pub(crate) fn is_voice(packet: Ump) -> bool {
     )
 }
 
-fn is_midi1(packet: Ump) -> bool {
-    packet.message_type() == MessageType::Midi1ChannelVoice
-}
-
-fn is_midi2(packet: Ump) -> bool {
-    packet.message_type() == MessageType::Midi2ChannelVoice
-}
-
-pub(crate) fn group(packet: Ump) -> u8 {
-    (packet.words()[0] >> 24) as u8 & 0xF
-}
-
-/// The status of a channel voice message, without its channel.
-pub(crate) fn status(packet: Ump) -> u8 {
-    (packet.words()[0] >> 20) as u8 & 0xF
-}
-
-pub(crate) fn channel(packet: Ump) -> u8 {
-    (packet.words()[0] >> 16) as u8 & 0xF
-}
-
-/// The note of a note's message, or the controller of a Control Change.
-pub(crate) fn index(packet: Ump) -> u8 {
-    (packet.words()[0] >> 8) as u8 & 0x7F
-}
-
-/// The value of a Control Change, in the seven bits of MIDI 1.0.
-fn value_7(packet: Ump) -> u8 {
-    if is_midi1(packet) {
-        packet.words()[0] as u8 & 0x7F
-    } else {
-        (packet.words()[1] >> 25) as u8
+/// The channel voice message of `packet`, with the Group and Channel it is for.
+fn channel_voice(packet: Ump) -> Option<(Address, Message)> {
+    let message = packet.decode().ok()?;
+    match message {
+        Message::Midi1ChannelVoice(to, _) | Message::Midi2ChannelVoice(to, _) => {
+            Some((to, message))
+        }
+        _ => None,
     }
 }
 
-/// Returns whether `packet` is a Program Change that names no bank.
-fn is_bankless(packet: Ump) -> bool {
-    is_midi2(packet) && status(packet) == 0xC && packet.words()[0] & 1 == 0
+/// The Control Change that `packet` is, of either protocol, with its value in the seven bits of
+/// MIDI 1.0.
+fn control_change(packet: Ump) -> Option<(Address, u8, u8)> {
+    match packet.decode().ok()? {
+        Message::Midi1ChannelVoice(to, midi1::Message::ControlChange { controller, value }) => {
+            Some((to, controller.get(), value.get()))
+        }
+        Message::Midi2ChannelVoice(to, ChannelVoice::ControlChange { controller, value }) => {
+            Some((to, controller.get(), value.to_u7().get()))
+        }
+        _ => None,
+    }
+}
+
+/// The Group, Channel and number of the note that `packet` is a Note On, a Note Off or a per-note
+/// message of.
+pub(crate) fn note_key(packet: Ump) -> Option<(u8, u8, u8)> {
+    let (to, message) = channel_voice(packet)?;
+    // A Portamento Control names a note too, and is about the channel.
+    if control_change(packet).is_some() {
+        return None;
+    }
+    let note = message.named_note()?;
+    Some((to.group.get(), to.channel.get(), note.get()))
 }
 
 /// Returns whether `packet` starts a note.
 pub(crate) fn is_note_on(packet: Ump) -> bool {
-    status(packet) == 0x9 && (is_midi2(packet) || is_midi1(packet) && packet.words()[0] & 0x7F != 0)
+    channel_voice(packet).is_some_and(|(_, message)| message.started_note().is_some())
 }
 
-/// Returns whether `packet` ends a note.
-pub(crate) fn is_note_off(packet: Ump) -> bool {
-    match status(packet) {
-        0x8 => is_voice(packet),
-        0x9 => is_midi1(packet) && packet.words()[0] & 0x7F == 0,
-        _ => false,
+/// Returns the Note Off that ends the note that `on` started, or `None` if it starts none.
+pub(crate) fn note_off_ending(on: Ump) -> Option<Ump> {
+    on.decode().ok()?.to_note_off().map(Ump::from)
+}
+
+/// The Control Change `packet` with `controller` for its own, in the protocol and with the value
+/// it has.
+fn with_controller(packet: Ump, controller: ControllerNumber) -> Ump {
+    match packet.decode() {
+        Ok(Message::Midi1ChannelVoice(to, midi1::Message::ControlChange { value, .. })) => {
+            let message = midi1::Message::control_change(controller, value);
+            Ump::from(Message::midi1(to, message))
+        }
+        Ok(Message::Midi2ChannelVoice(to, ChannelVoice::ControlChange { value, .. })) => {
+            let message = ChannelVoice::control_change(controller, value);
+            Ump::from(Message::midi2(to, message))
+        }
+        _ => packet,
     }
 }
 
-/// Returns the Note Off that ends the note that `on` started.
-pub(crate) fn note_off_for(on: Ump) -> Ump {
-    let word = on.words()[0] & 0xFF0F_7F00 | 0x0080_0000;
-    if is_midi1(on) {
-        Ump::masked([word | 64, 0, 0, 0])
+/// Returns a Control Change in the protocol of `packet` and for its Channel: `controller` with
+/// `value`, 0 or 127.
+fn control_like(packet: Ump, to: Address, controller: u8, value: u8) -> Ump {
+    let number = ControllerNumber::new(controller).unwrap_or(ControllerNumber::DAMPER_PEDAL);
+    let message = if packet.message_type() == MessageType::Midi2ChannelVoice {
+        let value = if value == 0 {
+            ControlValue::MIN
+        } else {
+            ControlValue::MAX
+        };
+        Message::midi2(to, ChannelVoice::control_change(number, value))
     } else {
-        Ump::masked([word, 0x8000_0000, 0, 0])
-    }
-}
-
-/// Returns a Control Change like `packet`, for `controller` and with `value`: 0 or 127.
-fn control_like(packet: Ump, controller: u8, value: u8) -> Ump {
-    let word = packet.words()[0] & 0xFF0F_0000 | 0x00B0_0000 | u32::from(controller) << 8;
-    if is_midi1(packet) {
-        Ump::masked([word | u32::from(value), 0, 0, 0])
-    } else {
-        let value = if value == 0 { 0 } else { u32::MAX };
-        Ump::masked([word, value, 0, 0])
-    }
+        let value = U7::new(value).unwrap_or(U7::MAX);
+        Message::midi1(to, midi1::Message::control_change(number, value))
+    };
+    Ump::from(message)
 }
 
 /// The pedals that keep sounding notes: sustain, sostenuto, soft, legato and hold 2.
@@ -314,7 +359,8 @@ impl InputState {
 
     /// Lets go of what the input `source` holds: its keys are up, and so are its pedals, but for
     /// one that another input holds down too. For an input that was unplugged, or one of which
-    /// messages were lost. Its controllers and pitch bend stay.
+    /// messages were lost. Its controllers and pitch bend stay, and so does what it set for single
+    /// notes, which the instrument keeps for the next note of that number.
     ///
     /// # Examples
     ///
@@ -325,38 +371,36 @@ impl InputState {
     /// state.release_all(InputId(0));
     /// ```
     pub fn release_all(&mut self, source: InputId) {
-        self.set.retain(|key, _| {
-            key.source != source
-                || !matches!(key.subject, Subject::Note(_) | Subject::PerNote { .. })
-        });
+        self.set
+            .retain(|key, _| key.source != source || !matches!(key.subject, Subject::Note(_)));
         for (_, lift, down) in self.pedals_down(Some(source)) {
-            if self.is_held_by_another(source, down) {
+            if !self.another_input_holds(source, down) {
+                let _ = self.take(source, lift);
+            } else if let Some((to, controller, _)) = control_change(down) {
                 self.set.remove(&Key {
                     source,
-                    group: group(down),
-                    channel: channel(down),
-                    subject: Subject::Controller(index(down)),
+                    group: to.group.get(),
+                    channel: to.channel.get(),
+                    subject: Subject::Controller(controller),
                 });
-            } else {
-                let _ = self.take(source, lift);
             }
         }
+        self.partial_messages.retain(|&(of, _), _| of != source);
     }
 
     /// Whether an input other than `source` holds down the pedal that `down` put down.
-    fn is_held_by_another(&self, source: InputId, down: Ump) -> bool {
-        self.pedals_down(None).iter().any(|&(of, _, other)| {
-            of != source
-                && (group(other), channel(other), index(other))
-                    == (group(down), channel(down), index(down))
-        })
+    fn another_input_holds(&self, source: InputId, down: Ump) -> bool {
+        let pedal = |packet| control_change(packet).map(|(to, controller, _)| (to, controller));
+        self.pedals_down(None)
+            .iter()
+            .any(|&(of, _, other)| of != source && pedal(other) == pedal(down))
     }
 
     /// The messages that lift what only `source` holds down.
     pub(crate) fn lifts_of(&self, source: InputId) -> Vec<Ump> {
         self.pedals_down(Some(source))
             .into_iter()
-            .filter(|&(_, _, down)| !self.is_held_by_another(source, down))
+            .filter(|&(_, _, down)| !self.another_input_holds(source, down))
             .map(|(_, lift, _)| lift)
             .collect()
     }
@@ -377,147 +421,282 @@ impl InputState {
 
     /// Takes a message, and returns what it did to the keys that are down.
     pub(crate) fn take(&mut self, source: InputId, packet: Ump) -> Keys {
-        let group = group(packet);
+        let is_reset = self.completes_reset(source, packet);
         if is_voice(packet) {
             return self.take_voice(source, packet);
         }
-        if !is_reset(packet) {
-            return Keys::Unchanged;
+        match packet.group() {
+            Some(group) if is_reset => {
+                self.forget(group.get());
+                Keys::LetGo { channel: None }
+            }
+            _ => Keys::Unchanged,
         }
-        self.forget(group);
-        Keys::LetGo { channel: None }
     }
 
-    fn forget(&mut self, group: u8) {
+    /// Reads `packet` of `source` as far as the messages of several packets go, and returns
+    /// whether it is one that [forgets](Self::forget) its Group, or ends one: a System Reset, or a
+    /// General MIDI System On or Off.
+    ///
+    /// Call it once for a packet. It forgets nothing itself, so that the caller can still ask what
+    /// is down.
+    pub(crate) fn completes_reset(&mut self, source: InputId, packet: Ump) -> bool {
+        let Some(group) = packet.group() else {
+            return false;
+        };
+        let message = (source, group.get());
+        if is_system_reset(packet) {
+            self.partial_messages.remove(&message);
+            return true;
+        }
+        // Another message of the Group ends one that is part way through (M2-104 7.7.1).
+        let is_sysex = packet.message_type() == MessageType::SysEx7;
+        if !is_sysex && !self.partial_messages.contains_key(&message) {
+            return false;
+        }
+        let reader = self
+            .partial_messages
+            .entry(message)
+            .or_insert_with(|| universal::Reader::for_any_device(group));
+        let is_general_midi = matches!(
+            reader.read_packet(packet),
+            Some(Packet::Universal(read))
+                if matches!(read.message, Universal::NonRealTime(NonRealTime::GeneralMidi(_)))
+        );
+        if !reader.is_receiving() {
+            self.partial_messages.remove(&message);
+        }
+        is_general_midi
+    }
+
+    /// Forgets what was set in `group`.
+    pub(crate) fn forget(&mut self, group: u8) {
         self.set.retain(|key, _| key.group != group);
         self.selections.retain(|&(of, _), _| of != group);
     }
 
     fn take_voice(&mut self, source: InputId, packet: Ump) -> Keys {
-        let (group, channel, note) = (group(packet), channel(packet), index(packet));
+        let Some((to, message)) = channel_voice(packet) else {
+            return Keys::Unchanged;
+        };
+        let (group, channel) = (to.group.get(), to.channel.get());
         let key = |subject| Key {
             source,
             group,
             channel,
             subject,
         };
-        let is_midi2 = is_midi2(packet);
-        match status(packet) {
-            _ if is_note_off(packet) => {
-                self.set.remove(&key(Subject::Note(note)));
-            }
-            0x9 => {
-                self.keep(key(Subject::Note(note)), &[packet]);
-                // The note that sounds is the latest struck, whichever inputs hold the key.
-                if let Some(&struck) = self.set.get(&key(Subject::Note(note))) {
-                    for (of, setting) in &mut self.set {
-                        if (of.group, of.channel, of.subject)
-                            == (group, channel, Subject::Note(note))
-                        {
-                            *setting = struck;
-                        }
-                    }
+        if let Some((_, note)) = message.ended_note() {
+            self.set.remove(&key(Subject::Note(note.get())));
+            return Keys::Unchanged;
+        }
+        if let Some((_, note)) = message.started_note() {
+            self.strike(key(Subject::Note(note.get())), packet);
+            return Keys::Unchanged;
+        }
+        match message {
+            Message::Midi1ChannelVoice(_, voice) => match voice {
+                midi1::Message::PolyphonicKeyPressure { note, .. } => {
+                    self.keep_per_note(key, note.get(), PerNoteValue::Pressure, packet);
                 }
-            }
-            // Per-note controllers and pitch bend, and poly pressure.
-            status @ (0x0 | 0x1 | 0x6 | 0xA) => {
-                let index = if status < 2 {
-                    packet.words()[0] as u8
-                } else {
-                    0
-                };
-                let subject = Subject::PerNote {
-                    note,
-                    status,
-                    index,
-                };
-                self.keep(key(subject), &[packet]);
-            }
-            // Per-note management: with its reset bit the note's values are gone.
-            0xF if packet.words()[0] & 1 != 0 => self.set.retain(|of, _| {
-                of.source != source
-                    || of.group != group
-                    || of.channel != channel
-                    || !matches!(of.subject, Subject::PerNote { note: of, .. } if of == note)
-            }),
-            0xB => return self.take_control(source, packet),
-            // A registered or assignable controller of MIDI 2.0.
-            status @ (0x2 | 0x3) => {
-                let (bank, index) = (note, packet.words()[0] as u8 & 0x7F);
-                let is_zone = status == 0x2 && bank == 0 && index == 6;
-                let subject = Subject::Parameter {
-                    assignable: status == 0x3,
-                    bank,
-                    index,
-                    part: 0,
-                    members: if is_zone {
-                        (packet.words()[1] >> 25) as u8
-                    } else {
-                        0
-                    },
-                };
-                self.drop_steps(key(subject));
-                self.keep(key(subject), &[packet]);
-            }
-            status @ (0x4 | 0x5) => {
-                let subject = Subject::Step {
-                    assignable: status == 0x5,
-                    bank: note,
-                    index: packet.words()[0] as u8 & 0x7F,
-                    is_relative: true,
-                    is_before_lsb: false,
-                };
-                // Each says a change in two's complement, so their sum is one too.
-                let before = self
-                    .set
-                    .get(&key(subject))
-                    .map_or(0, |setting| setting.last().words()[1].cast_signed());
-                let [word, by, ..] = *packet.words() else {
-                    return Keys::Unchanged;
-                };
-                let sum = before.saturating_add(by.cast_signed());
-                let packet = Ump::masked([word, sum.cast_unsigned(), 0, 0]);
-                self.keep(key(subject), &[packet]);
-            }
-            0xC => {
-                let names_bank = is_midi2 && packet.words()[0] & 1 != 0;
-                let mut packets = Vec::with_capacity(PACKETS);
-                // A MIDI 1.0 program takes the bank that the controllers selected.
-                if !is_midi2 {
-                    for controller in [0, 32] {
-                        let setting = self.set.get(&key(Subject::Controller(controller)));
-                        packets.extend(setting.map(Setting::last));
-                    }
+                midi1::Message::ControlChange { controller, value } => {
+                    return self.take_control(source, packet, to, controller.get(), value.get());
                 }
-                if !names_bank && packets.is_empty() {
-                    // The bank stays what the program before made it.
-                    if let Some(before) = self.set.get(&key(Subject::Program)) {
-                        packets.extend_from_slice(before.packets());
-                        // A program there that neither named a bank nor took one from
-                        // the controllers says nothing of it.
-                        let before_it = packets.len().checked_sub(2);
-                        let before_it = before_it.and_then(|at| packets.get(at));
-                        let takes = before_it.is_some_and(|&packet| status(packet) == 0xB);
-                        let leaves = packets
-                            .last()
-                            .is_some_and(|&last| is_bankless(last) || (is_midi1(last) && !takes));
-                        if leaves {
-                            packets.pop();
-                        }
-                    }
+                midi1::Message::ProgramChange(_) => self.keep_program(key, packet, false, false),
+                midi1::Message::ChannelPressure(_) => self.keep(key(Subject::Pressure), &[packet]),
+                midi1::Message::PitchBend(_) => self.keep(key(Subject::Bend), &[packet]),
+                midi1::Message::NoteOn { .. } | midi1::Message::NoteOff { .. } => {}
+            },
+            Message::Midi2ChannelVoice(_, voice) => match voice {
+                ChannelVoice::PolyPressure { note, .. } => {
+                    self.keep_per_note(key, note.get(), PerNoteValue::Pressure, packet);
                 }
-                packets.push(packet);
-                self.keep(key(Subject::Program), &packets);
-            }
-            0xD => self.keep(key(Subject::Pressure), &[packet]),
-            0xE => self.keep(key(Subject::Bend), &[packet]),
+                ChannelVoice::PerNotePitchBend { note, .. } => {
+                    self.keep_per_note(key, note.get(), PerNoteValue::PitchBend, packet);
+                }
+                ChannelVoice::RegisteredPerNoteController {
+                    note, controller, ..
+                } => {
+                    let number = match controller {
+                        MaybeReserved::Value(named) => named.number(),
+                        MaybeReserved::Reserved(number) => number.get(),
+                    };
+                    let value = PerNoteValue::Registered(number);
+                    self.keep_per_note(key, note.get(), value, packet);
+                }
+                ChannelVoice::AssignablePerNoteController {
+                    note, controller, ..
+                } => {
+                    let value = PerNoteValue::Assignable(controller);
+                    self.keep_per_note(key, note.get(), value, packet);
+                }
+                // With its reset flag the note's values are gone, whichever input set them.
+                ChannelVoice::PerNoteManagement { note, management } if management.resets() => {
+                    self.set.retain(|of, _| {
+                        (of.group, of.channel) != (group, channel)
+                            || !matches!(of.subject, Subject::PerNote { note: of, .. }
+                                if of == note.get())
+                    });
+                }
+                ChannelVoice::RegisteredController { controller, value } => {
+                    let number = (false, controller.bank().get(), controller.index().get());
+                    // The MPE Configuration Message (RPN 0/6).
+                    let is_zone = (number.1, number.2) == (0, 6);
+                    let members = if is_zone { value.to_u7().get() } else { 0 };
+                    self.keep_value(key, number, members, packet);
+                }
+                ChannelVoice::AssignableController {
+                    controller,
+                    value: _,
+                } => {
+                    let number = (true, controller.bank().get(), controller.index().get());
+                    self.keep_value(key, number, 0, packet);
+                }
+                ChannelVoice::RelativeRegisteredController { controller, data } => {
+                    let subject = Subject::Step {
+                        assignable: false,
+                        bank: controller.bank().get(),
+                        index: controller.index().get(),
+                        is_relative: true,
+                        is_before_lsb: false,
+                    };
+                    self.add_relative(key(subject), to, data, |data| {
+                        ChannelVoice::RelativeRegisteredController { controller, data }
+                    });
+                }
+                ChannelVoice::RelativeAssignableController { controller, data } => {
+                    let subject = Subject::Step {
+                        assignable: true,
+                        bank: controller.bank().get(),
+                        index: controller.index().get(),
+                        is_relative: true,
+                        is_before_lsb: false,
+                    };
+                    self.add_relative(key(subject), to, data, |data| {
+                        ChannelVoice::RelativeAssignableController { controller, data }
+                    });
+                }
+                ChannelVoice::ControlChange { controller, value } => {
+                    let value = value.to_u7().get();
+                    return self.take_control(source, packet, to, controller.get(), value);
+                }
+                ChannelVoice::ProgramChange { bank, .. } => {
+                    self.keep_program(key, packet, true, bank.is_some());
+                }
+                ChannelVoice::ChannelPressure(_) => self.keep(key(Subject::Pressure), &[packet]),
+                ChannelVoice::PitchBend(_) => self.keep(key(Subject::Bend), &[packet]),
+                ChannelVoice::PerNoteManagement { .. }
+                | ChannelVoice::NoteOn { .. }
+                | ChannelVoice::NoteOff { .. } => {}
+            },
             _ => {}
         }
         Keys::Unchanged
     }
 
-    fn take_control(&mut self, source: InputId, packet: Ump) -> Keys {
-        let (group, channel, controller) = (group(packet), channel(packet), index(packet));
+    /// Keeps the Note On `packet` of the key `note`.
+    fn strike(&mut self, note: Key, packet: Ump) {
+        self.keep(note, &[packet]);
+        // The note that sounds is the latest struck, whichever inputs hold the key.
+        if let Some(&struck) = self.set.get(&note) {
+            for (of, setting) in &mut self.set {
+                if (of.group, of.channel, of.subject) == (note.group, note.channel, note.subject) {
+                    *setting = struck;
+                }
+            }
+        }
+    }
+
+    fn keep_per_note(
+        &mut self,
+        key: impl Fn(Subject) -> Key,
+        note: u8,
+        value: PerNoteValue,
+        packet: Ump,
+    ) {
+        self.keep(key(Subject::PerNote { note, value }), &[packet]);
+    }
+
+    /// Keeps a MIDI 2.0 value of a parameter, given as whether it is assignable, its bank and
+    /// its index.
+    fn keep_value(
+        &mut self,
+        key: impl Fn(Subject) -> Key,
+        (assignable, bank, index): (bool, u8, u8),
+        members: u8,
+        packet: Ump,
+    ) {
+        let subject = Subject::Parameter {
+            assignable,
+            bank,
+            index,
+            part: 0,
+            members,
+        };
+        self.drop_steps(key(subject));
+        self.keep(key(subject), &[packet]);
+    }
+
+    /// Adds `data` to the relative controller kept at `key`, which `message` writes.
+    fn add_relative(
+        &mut self,
+        key: Key,
+        to: Address,
+        data: i32,
+        message: impl Fn(i32) -> ChannelVoice,
+    ) {
+        let before = self.set.get(&key).map_or(0, relative_data);
+        let sum = before.saturating_add(data);
+        self.keep(key, &[Ump::from(Message::midi2(to, message(sum)))]);
+    }
+
+    /// Keeps the Program Change `packet` with what gives it its bank.
+    fn keep_program(
+        &mut self,
+        key: impl Fn(Subject) -> Key,
+        packet: Ump,
+        is_midi2: bool,
+        names_bank: bool,
+    ) {
+        let mut packets = Vec::with_capacity(PACKETS);
+        // A MIDI 1.0 program takes the bank that the controllers selected.
+        if !is_midi2 {
+            for controller in [0, 32] {
+                let setting = self.set.get(&key(Subject::Controller(controller)));
+                packets.extend(setting.map(Setting::last));
+            }
+        }
+        if !names_bank && packets.is_empty() {
+            // The bank stays what the program before made it.
+            if let Some(before) = self.set.get(&key(Subject::Program)) {
+                packets.extend_from_slice(before.packets());
+                // A program there that neither named a bank nor took one from
+                // the controllers says nothing of it.
+                let before_it = packets.len().checked_sub(2);
+                let before_it = before_it.and_then(|at| packets.get(at));
+                let takes = before_it.is_some_and(|&packet| control_change(packet).is_some());
+                let leaves = packets
+                    .last()
+                    .is_some_and(|&last| says_no_bank(last, takes));
+                if leaves {
+                    packets.pop();
+                }
+            }
+        }
+        packets.push(packet);
+        self.keep(key(Subject::Program), &packets);
+    }
+
+    fn take_control(
+        &mut self,
+        source: InputId,
+        packet: Ump,
+        to: Address,
+        controller: u8,
+        value: u8,
+    ) -> Keys {
+        let (group, channel) = (to.group.get(), to.channel.get());
+        let is_midi2 = packet.message_type() == MessageType::Midi2ChannelVoice;
         let key = |subject| Key {
             source,
             group,
@@ -527,17 +706,20 @@ impl InputState {
         let channel_key = (group, channel);
         // A MIDI 2.0 receiver ignores bank select, data entry and the selection of a parameter
         // as Control Changes: it has messages of their own for them.
-        if is_midi2(packet) && matches!(controller, 0 | 6 | 32 | 38 | 98..=101) {
+        if is_midi2 && matches!(controller, 0 | 6 | 32 | 38 | 98..=101) {
             return Keys::Unchanged;
         }
         match controller {
             // The halves of a parameter's number.
             98..=101 => {
                 let selection = self.selections.entry(channel_key).or_default();
-                selection.select(packet);
+                selection.select(controller, packet);
                 selection.order = self.count;
                 self.count += 1;
             }
+            // A MIDI 2.0 receiver takes no step from a Control Change: it has the relative
+            // controllers for that. To it 96 and 97 are controllers like any other.
+            96 | 97 if is_midi2 => self.keep(key(Subject::Controller(controller)), &[packet]),
             // Data entry, and its increment and decrement.
             6 | 38 | 96 | 97 => {
                 let selection = self.selections.get(&channel_key).copied();
@@ -556,7 +738,8 @@ impl InputState {
                         is_relative: false,
                         is_before_lsb: false,
                     };
-                    self.step(key(subject), &selection, packet);
+                    let by = if controller == 96 { 1 } else { -1 };
+                    self.step(key(subject), &selection, packet, by);
                     return Keys::Unchanged;
                 }
                 let subject = {
@@ -565,7 +748,7 @@ impl InputState {
                         bank,
                         index,
                         part: controller,
-                        members: if is_zone { value_7(packet) } else { 0 },
+                        members: if is_zone { value } else { 0 },
                     }
                 };
                 let halves = selection.halves[usize::from(selection.is_assignable)];
@@ -606,9 +789,9 @@ impl InputState {
             121 => {
                 // What a receiver does with the selection: none is selected.
                 let selection = self.selections.get_mut(&channel_key);
-                if let Some(selection) = selection.filter(|_| is_midi1(packet)) {
-                    let msb = control_like(packet, 101, 127);
-                    let lsb = control_like(packet, 100, 127);
+                if let Some(selection) = selection.filter(|_| !is_midi2) {
+                    let msb = control_like(packet, to, 101, 127);
+                    let lsb = control_like(packet, to, 100, 127);
                     selection.halves = [[Some(msb), Some(lsb)], [None, None]];
                     selection.is_assignable = false;
                 }
@@ -630,13 +813,12 @@ impl InputState {
     }
 
     /// Adds a Data Increment or Decrement to the steps of `key`.
-    fn step(&mut self, key: Key, selection: &Selection, packet: Ump) {
-        let sign = |packet: Ump| if index(packet) == 96 { 1 } else { -1 };
+    fn step(&mut self, key: Key, selection: &Selection, packet: Ump, by: i16) {
         let before = self.set.get(&key).map_or(0, net_steps);
         let halves = selection.halves[usize::from(selection.is_assignable)];
         let mut packets: Vec<Ump> = halves.into_iter().flatten().collect();
         packets.push(packet);
-        self.keep_steps(key, packets, before + sign(packet));
+        self.keep_steps(key, packets, before + by);
     }
 
     /// Keeps `net` steps of `key`, up if it is positive. `packets` are a step and, ahead of it,
@@ -648,13 +830,12 @@ impl InputState {
             return;
         };
         // The step in the direction of what is left.
-        let controller = if net > 0 { 96 } else { 97 };
-        *step = Ump::masked([
-            step.words()[0] & !0x7F00 | controller << 8,
-            step.words().get(1).copied().unwrap_or(0),
-            0,
-            0,
-        ]);
+        let controller = if net > 0 {
+            ControllerNumber::DATA_INCREMENT
+        } else {
+            ControllerNumber::DATA_DECREMENT
+        };
+        *step = with_controller(*step, controller);
         self.keep(key, &packets);
         if let Some(setting) = self.set.get_mut(&key) {
             setting.times = u8::try_from(net.unsigned_abs()).unwrap_or(u8::MAX);
@@ -701,10 +882,11 @@ impl InputState {
             let is_relative = *is_relative;
             let earlier = self.set.remove(&before);
             if is_relative {
-                let by = |setting: &Setting| setting.last().words()[1].cast_signed();
-                let sum = earlier.as_ref().map_or(0, by).saturating_add(by(&later));
-                let word = later.last().words()[0];
-                self.keep(before, &[Ump::masked([word, sum.cast_unsigned(), 0, 0])]);
+                let sum = earlier
+                    .as_ref()
+                    .map_or(0, relative_data)
+                    .saturating_add(relative_data(&later));
+                self.keep(before, &[with_relative_data(later.last(), sum)]);
             } else {
                 let net = earlier.as_ref().map_or(0, net_steps) + net_steps(&later);
                 self.keep_steps(before, later.packets().to_vec(), net);
@@ -842,13 +1024,13 @@ impl InputState {
             .into_iter()
             .filter(|(key, setting)| {
                 source.is_none_or(|source| key.source == source)
-                    && value_7(setting.last()) >= 64
                     && !is_reset_after(key, setting.order)
             })
-            .map(|(key, setting)| {
+            .filter_map(|(key, setting)| {
                 let down = setting.last();
-                let lift = control_like(down, index(down), 0);
-                (key.source, lift, down)
+                let (to, controller, value) = control_change(down)?;
+                let lift = control_like(down, to, controller, 0);
+                (value >= 64).then_some((key.source, lift, down))
             })
             .collect()
     }
@@ -856,27 +1038,55 @@ impl InputState {
 
 /// How many more Data Increments than Decrements `setting` has, which is one of them.
 fn net_steps(setting: &Setting) -> i16 {
-    let sign = if index(setting.last()) == 96 { 1 } else { -1 };
+    let is_up = control_change(setting.last()).is_some_and(|(_, controller, _)| controller == 96);
+    let sign = if is_up { 1 } else { -1 };
     i16::from(setting.times) * sign
 }
 
-/// Returns whether `packet` is a System Reset, or a General MIDI System On or Off, which is whole
-/// in one packet.
-pub(crate) fn is_reset(packet: Ump) -> bool {
-    match packet.message_type() {
-        MessageType::System => (packet.words()[0] >> 16) as u8 == 0xFF,
-        MessageType::SysEx7 => is_general_midi_reset(packet),
+/// The change that the relative controller `setting` says.
+fn relative_data(setting: &Setting) -> i32 {
+    match setting.last().decode() {
+        Ok(Message::Midi2ChannelVoice(
+            _,
+            ChannelVoice::RelativeRegisteredController { data, .. }
+            | ChannelVoice::RelativeAssignableController { data, .. },
+        )) => data,
+        _ => 0,
+    }
+}
+
+/// The relative controller `packet` with `sum` as the change it says.
+fn with_relative_data(packet: Ump, sum: i32) -> Ump {
+    let Ok(Message::Midi2ChannelVoice(to, mut voice)) = packet.decode() else {
+        return packet;
+    };
+    if let ChannelVoice::RelativeRegisteredController { data, .. }
+    | ChannelVoice::RelativeAssignableController { data, .. } = &mut voice
+    {
+        *data = sum;
+    }
+    Ump::from(Message::midi2(to, voice))
+}
+
+/// Whether the Program Change `packet` says nothing of its bank: it names none, and, being of
+/// MIDI 1.0, `takes_bank` none from the controllers before it either.
+fn says_no_bank(packet: Ump, takes_bank: bool) -> bool {
+    match packet.decode() {
+        Ok(Message::Midi2ChannelVoice(_, ChannelVoice::ProgramChange { bank, .. })) => {
+            bank.is_none()
+        }
+        Ok(Message::Midi1ChannelVoice(..)) => !takes_bank,
         _ => false,
     }
 }
 
-/// Returns whether `packet` is a whole General MIDI System On or Off.
-fn is_general_midi_reset(packet: Ump) -> bool {
-    let &[first, second, ..] = packet.words() else {
-        return false;
-    };
-    let is_whole = (first >> 20) & 0xF == 0;
-    let universal = (first >> 8) as u8 == 0x7E;
-    let general_midi = (second >> 24) as u8 == 0x09;
-    is_whole && universal && general_midi
+/// Returns whether `packet` is a System Reset.
+pub(crate) fn is_system_reset(packet: Ump) -> bool {
+    matches!(
+        packet.decode(),
+        Ok(Message::System(
+            _,
+            system::Message::RealTime(RealTime::Reset)
+        ))
+    )
 }

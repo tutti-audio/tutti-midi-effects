@@ -214,7 +214,7 @@ fn what_is_set_anew_is_said_once() {
 #[test]
 fn a_reset_forgets_what_was_set() {
     let system_reset = Ump::masked([0x10FF_0000, 0, 0, 0]);
-    let general_midi_on = Ump::masked([0x3006_7E7F, 0x0901_0000, 0, 0]);
+    let general_midi_on = Ump::masked([0x3004_7E7F, 0x0901_0000, 0, 0]);
     for reset in [system_reset, general_midi_on] {
         let packets = [control(7, 1), on(60), reset, control(1, 2)];
         assert_eq!(said_after(&packets), [control(1, 2)]);
@@ -332,4 +332,152 @@ fn a_data_entry_lsb_ends_the_sum_of_the_steps_before_it() {
     let packets = [&select[..], &[msb, up, lsb, up]].concat();
     let modes = Modes::default();
     assert_eq!(chased(modes, &said_ahead(&state)), chased(modes, &packets));
+}
+
+/// What a receiver was told before the take, by some other song: controllers, pressure, the
+/// wheel, a bank and a program, and two parameters.
+fn told_by_another_song(random: &mut Random) -> Vec<Ump> {
+    let mut packets = Vec::new();
+    for _ in 0..random.below(12) {
+        let channel = random.one_of(&[0, 1, 2, 15]);
+        let value = random.one_of(&[0, 1, 5, 64, 127]);
+        let head = |status: u32| 0x2000_0000 | status << 20 | channel << 16;
+        let control = |number: u32, value: u32| head(0xB) | number << 8 | value;
+        let words = match random.below(6) {
+            0 => vec![control(random.one_of(&[1, 7, 10, 11, 64, 66, 74]), value)],
+            1 => vec![head(0xD) | value << 8],
+            2 => vec![head(0xE) | value << 8 | value],
+            3 => vec![
+                control(0, value),
+                control(32, value),
+                head(0xC) | value << 8,
+            ],
+            kind => {
+                let [msb, lsb] = if kind == 4 { [101, 100] } else { [99, 98] };
+                let index = random.one_of(&[0, 1, 2]);
+                vec![control(msb, 0), control(lsb, index), control(6, value)]
+            }
+        };
+        packets.extend(words.into_iter().map(|word| Ump::masked([word, 0, 0, 0])));
+    }
+    packets
+}
+
+/// The same as [`what_is_said_ahead_brings_a_receiver_where_everything_did`], for an instrument
+/// that does not stand at its start: what is said ahead moves what the inputs moved, and nothing
+/// else. It fails where a rule of the receiver changes and the state does not.
+#[test]
+fn what_is_said_ahead_does_the_same_to_an_instrument_that_stands_elsewhere() {
+    let level = Level2::new().with_recommended_ignores(false);
+    let modes = [
+        Modes::GeneralMidi(GeneralMidi::Level2(level)),
+        Modes::default(),
+    ];
+    let mut random = Random(0x0DD5);
+    for round in 0..4000 {
+        let before = told_by_another_song(&mut random);
+        // The take begins with a whole parameter number and bank on each Channel: with half a
+        // number, the other half is the instrument's, and a MIDI 1.0 program with no Bank
+        // Select before it takes the instrument's bank. The state knows neither.
+        let mut packets: Vec<Ump> = [0, 1, 2, 15]
+            .into_iter()
+            .flat_map(|channel: u32| {
+                [99 << 8, 98 << 8 | 1, 101 << 8, 100 << 8 | 1, 0, 32 << 8]
+                    .map(|cc| Ump::masked([0x20B0_0000 | channel << 16 | cc, 0, 0, 0]))
+            })
+            .collect();
+        packets.extend((0..random.below(30) + 1).flat_map(|_| messages(&mut random)));
+        let mut state = InputState::new();
+        for &packet in &packets {
+            state.receive(InputId(0), packet);
+        }
+        let said = said_ahead(&state);
+        for modes in modes {
+            assert_eq!(
+                chased(modes, &[&before[..], &said].concat()),
+                chased(modes, &[&before[..], &packets].concat()),
+                "round {round}: after {before:08X?}, {packets:08X?} said as {said:08X?}"
+            );
+        }
+    }
+}
+
+/// Omni and mono are kept for an instrument that another song left in the other mode.
+#[test]
+fn a_mode_set_back_is_said_to_an_instrument_in_the_other() {
+    for (left_in, packets) in [
+        (control(124, 0), [control(124, 0), control(125, 0)]),
+        (control(126, 1), [control(126, 1), control(127, 0)]),
+    ] {
+        let said = said_after(&packets);
+        let modes = Modes::default();
+        assert_eq!(
+            chased(modes, &[&[left_in][..], &said].concat()),
+            chased(modes, &[&[left_in][..], &packets].concat()),
+            "{packets:08X?} said as {said:08X?}"
+        );
+    }
+}
+
+/// A General MIDI System On in two packets, of `first` of its four bytes and the rest.
+fn general_midi_on_in_two(first: usize) -> [Ump; 2] {
+    let bytes = [0x7E, 0x7F, 0x09, 0x01];
+    let (start, end) = bytes.split_at(first);
+    [(1, start), (3, end)].map(|(status, bytes): (u32, &[u8])| {
+        let byte = |at: usize| u32::from(bytes.get(at).copied().unwrap_or(0));
+        let count = bytes.len() as u32;
+        let head = 0x3000_0000 | status << 20 | count << 16 | byte(0) << 8 | byte(1);
+        let rest = byte(2) << 24 | byte(3) << 16;
+        Ump::masked([head, rest, 0, 0])
+    })
+}
+
+#[test]
+fn general_midi_on_in_several_packets_forgets_what_was_set() {
+    for first in [2, 1] {
+        let [start, end] = general_midi_on_in_two(first);
+        let before = [control(7, 1), on(60)];
+        let after = [control(1, 2)];
+        let packets = [&before[..], &[start, end], &after].concat();
+        assert_eq!(said_after(&packets), after, "split after {first}");
+        // Half of it forgets nothing, and another message of its Group ends it.
+        let cut = [&before[..], &[start], &after, &[end]].concat();
+        assert_eq!(said_after(&cut).len(), 3, "split after {first}");
+    }
+}
+
+/// A packet of another input does not end a message, and a clone does not have it.
+#[test]
+fn a_message_part_way_through_belongs_to_its_input() {
+    let [start, end] = general_midi_on_in_two(2);
+    let mut state = InputState::new();
+    state.receive(InputId(0), control(7, 1));
+    state.receive(InputId(0), start);
+    let mut copy = state.clone();
+    state.receive(InputId(1), control(1, 2));
+    state.receive(InputId(0), end);
+    assert_eq!(said_ahead(&state), []);
+    copy.receive(InputId(0), end);
+    assert_eq!(said_ahead(&copy), [control(7, 1)]);
+}
+
+/// The instrument keeps what was set for a single note, so an input that is unplugged leaves it
+/// there for the next note of that number.
+#[test]
+fn a_value_of_a_note_stays_when_its_input_is_let_go() {
+    let bend = Ump::masked([0x4060_3C00, 0xA000_0000, 0, 0]);
+    let strike = Ump::masked([0x4090_3C00, 0x8000_0000, 0, 0]);
+    let mut state = InputState::new();
+    state.receive(InputId(0), strike);
+    state.receive(InputId(0), bend);
+    state.release_all(InputId(0));
+    assert_eq!(said_ahead(&state), [bend]);
+    state.receive(InputId(1), strike);
+    let said = said_ahead(&state);
+    assert!(said.contains(&bend), "{said:08X?}");
+
+    // Until a Per-Note Management message resets the note, from whichever input.
+    state.receive(InputId(1), Ump::masked([0x40F0_3C01, 0, 0, 0]));
+    let said = said_ahead(&state);
+    assert!(!said.contains(&bend), "{said:08X?}");
 }
