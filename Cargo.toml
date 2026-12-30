@@ -49,18 +49,18 @@ serde = [
 # Every repository of a build takes the same revision of each, or the types do not unify.
 tutti-units = { git = "https://github.com/tutti-audio/tutti-units", rev = "f0a7c0fdd3444e0ad59b3afc95d71bbbfd9cc3ce", version = "0.1.0", default-features = false }
 # The transport a step clock and a delay read: plain values, with no graph and no clock of its own.
-tutti-timeline = { git = "https://github.com/tutti-audio/tutti-timeline", rev = "02126ba16d8eb1a252ec2af41c5ceb5aed537617", version = "0.1.0" }
+tutti-timeline = { git = "https://github.com/tutti-audio/tutti-timeline", rev = "188f26119cec144bd72d53bc36b3b0262dd83cf5", version = "0.1.0" }
 # The packets every effect takes and gives.
-tutti-ump = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "fa7a52254d836f8726f45ec2e46222993d77c5d0", version = "0.1.0", default-features = false }
+tutti-ump = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "c6425e6bbc525d5c8528a6f0a3ff0339cd94ae9d", version = "0.1.0", default-features = false }
 # The receiver of the keys and pedals (`receiver`).
-tutti-midi1 = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "fa7a52254d836f8726f45ec2e46222993d77c5d0", version = "0.1.0", default-features = false, features = ["receiver"] }
-tutti-midi-receiver = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "fa7a52254d836f8726f45ec2e46222993d77c5d0", version = "0.1.0" }
-tutti-midi-set = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "fa7a52254d836f8726f45ec2e46222993d77c5d0", version = "0.1.0" }
+tutti-midi1 = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "c6425e6bbc525d5c8528a6f0a3ff0339cd94ae9d", version = "0.1.0", default-features = false, features = ["receiver"] }
+tutti-midi-receiver = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "c6425e6bbc525d5c8528a6f0a3ff0339cd94ae9d", version = "0.1.0" }
+tutti-midi-set = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "c6425e6bbc525d5c8528a6f0a3ff0339cd94ae9d", version = "0.1.0" }
 # The MIDI Clip Files a clip is read from and written to.
-tutti-midi-file = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "fa7a52254d836f8726f45ec2e46222993d77c5d0", version = "0.1.0" }
+tutti-midi-file = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "c6425e6bbc525d5c8528a6f0a3ff0339cd94ae9d", version = "0.1.0" }
 # The General MIDI 2 MPE receiver whose chase the clip player sends, and the Universal messages it reads.
-tutti-general-midi = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "fa7a52254d836f8726f45ec2e46222993d77c5d0", version = "0.1.0", features = ["mpe"] }
-tutti-universal-sysex = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "fa7a52254d836f8726f45ec2e46222993d77c5d0", version = "0.1.0" }
+tutti-general-midi = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "c6425e6bbc525d5c8528a6f0a3ff0339cd94ae9d", version = "0.1.0", features = ["mpe"] }
+tutti-universal-sysex = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "c6425e6bbc525d5c8528a6f0a3ff0339cd94ae9d", version = "0.1.0" }
 serde = { version = "1.0.230", optional = true, default-features = false, features = ["derive", "alloc"] }
 
 [dev-dependencies]
