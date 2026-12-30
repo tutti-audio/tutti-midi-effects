@@ -241,8 +241,101 @@ fn a_key_struck_just_before_a_wrap_begins_the_next_lap() {
             vec![(at, on(60)), (2.0, ended(60))]
         };
         assert_eq!(takes(&recorder), [first, second], "{before} frames before");
-        // What was given as it was played is not taken back.
-        assert_eq!(recorder.try_next(), Some((beat(at), on(60))));
+        // What was given as it was played is not taken back, and it is ended there.
+        let given: Vec<_> = std::iter::from_fn(|| recorder.try_next()).collect();
+        let expected = [
+            (beat(at), on(60)),
+            (beat(2.0), ended(60)),
+            (beat(0.0), on(60)),
+            (beat(0.4), off(60)),
+        ];
+        assert_eq!(given, expected, "{before} frames before");
+    }
+}
+
+/// Every key `packets` strikes is let go again in them, once, and no other is.
+fn assert_every_note_ends(packets: &[(Beat, Ump)], round: u64) {
+    let mut down = [false; 128];
+    for &(at, packet) in packets {
+        let word = packet.words()[0];
+        let number = (word >> 8 & 0x7F) as usize;
+        match word >> 20 & 0xF {
+            0x9 => {
+                assert!(
+                    !down[number],
+                    "round {round}: {number} struck while down at {at:?}"
+                );
+                down[number] = true;
+            }
+            0x8 => {
+                assert!(
+                    down[number],
+                    "round {round}: {number} let go while up at {at:?}"
+                );
+                down[number] = false;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(down, [false; 128], "round {round}: {packets:?}");
+}
+
+#[test]
+fn what_try_next_gives_ends_every_note_however_late_it_is_read() {
+    let mut state = 0x2545_F491_4F6C_DD1D_u64;
+    let mut below = |limit: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % limit
+    };
+    for round in 0..300 {
+        let mut frames: Vec<u64> = (0..40)
+            .map(|_| match below(3) {
+                // Around a wrap, one each 1000 frames.
+                0 => (below(8) + 1) * 1000 - 60 + below(70),
+                _ => below(8000),
+            })
+            .collect();
+        frames.sort_unstable();
+        let events: Vec<(u64, InputId, Ump)> = frames
+            .into_iter()
+            .map(|at| {
+                let input = if below(4) == 0 { PADS } else { KEYBOARD };
+                let number = 60 + below(3) as u8;
+                let packet = if below(2) == 0 {
+                    on(number)
+                } else {
+                    off(number)
+                };
+                (at, input, packet)
+            })
+            .collect();
+        // Read after every step of at most `step` frames, or all at the end.
+        let given = |step: Option<u64>, below: &mut dyn FnMut(u64) -> u64| {
+            let mut recorder = recorder(0.0, 2.0, &InputState::new()).every_lap();
+            for &(at, input, packet) in &events {
+                recorder.receive(input, frame(at), packet);
+            }
+            recorder.follow(&looping(2.0), frame(0)..frame(8000));
+            recorder.follow(&transport(), frame(8000)..frame(8100));
+            let mut given = Vec::new();
+            let mut to = 0;
+            while to < 8100 {
+                to += step.map_or(8100, |step| below(step) + 1);
+                recorder.advance(frame(to));
+                if step.is_some() {
+                    given.extend(std::iter::from_fn(|| recorder.try_next()));
+                }
+            }
+            given.extend(std::iter::from_fn(|| recorder.try_next()));
+            assert!(recorder.is_finished());
+            given
+        };
+        let at_the_end = given(None, &mut below);
+        let as_it_went = given(Some(60), &mut below);
+        assert_eq!(as_it_went, at_the_end, "round {round}");
+        assert_every_note_ends(&at_the_end, round);
     }
 }
 
