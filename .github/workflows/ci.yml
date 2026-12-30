@@ -19,33 +19,44 @@ jobs:
       # Every tutti-audio repository is in Cargo.lock at one revision, or its types do not unify.
       - run: ci/check-revisions.sh Cargo.lock
       - run: ci/check-revisions-test.sh
-      - run: cargo clippy --all-targets --all-features --locked
-      - run: cargo clippy --all-targets --no-default-features --locked
-      - run: cargo test --all-features --locked
-      - run: cargo test --no-default-features --locked
-      # The effects are no nodes: they take nothing of the graph, in any dependency.
+      - run: cargo clippy --workspace --all-targets --all-features --locked
+      - run: cargo clippy --workspace --all-targets --no-default-features --locked
+      - run: cargo test --workspace --all-features --locked
+      - run: cargo test --workspace --no-default-features --locked
+      # Each crate builds with the features it asks for alone, so that one it does not ask for is not
+      # hidden by another crate's: with no features, and with `serde` where it has it.
       - run: |
-          tree=$(cargo tree --all-features --locked --prefix none)
+          for crate in $(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[].name'); do
+            cargo clippy -p "$crate" --all-targets --no-default-features --locked || exit 1
+          done
+          for crate in $(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.features.serde) | .name'); do
+            cargo clippy -p "$crate" --all-targets --features serde --locked || exit 1
+          done
+      # No crate here is a node: none takes anything of the graph, in any dependency.
+      - run: |
+          tree=$(cargo tree --workspace --all-features --locked --prefix none) || exit 1
           if echo "$tree" | grep -E '^tutti-graph'; then
-            echo "tutti-midi-effects depends on the graph"; exit 1
+            echo "a crate depends on the graph"; exit 1
           fi
-      - run: cargo doc --no-deps --locked
+      - run: cargo doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
-      - run: cargo doc --no-deps --all-features --locked
+      - run: cargo doc --workspace --no-deps --all-features --locked
         env:
           RUSTDOCFLAGS: -D warnings
-      - run: cargo doc --no-deps --all-features --document-private-items --locked
+      - run: cargo doc --workspace --no-deps --all-features --document-private-items --locked
         env:
           RUSTDOCFLAGS: -D warnings
-      - run: cargo check --target wasm32-unknown-unknown --locked
-      # The crate is no_std: build it for a target with no std (alloc comes with it).
-      - run: cargo build --no-default-features --target x86_64-unknown-none --locked
-      - run: cargo build --all-features --target x86_64-unknown-none --locked
-      # A target with no 64-bit atomics and no std: the crate builds for it, with no features and with all.
+      - run: cargo check --workspace --all-features --target wasm32-unknown-unknown --locked
+      # The crates are no_std: build each alone for a target with no std (alloc comes with it), and
+      # for one that has no 64-bit atomics either, with no features and with all.
       - run: |
-          cargo build --no-default-features --target thumbv7em-none-eabihf --locked
-          cargo build --all-features --target thumbv7em-none-eabihf --locked
+          for crate in $(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[].name'); do
+            for target in x86_64-unknown-none thumbv7em-none-eabihf; do
+              cargo build -p "$crate" --no-default-features --target $target --locked || exit 1
+              cargo build -p "$crate" --all-features --target $target --locked || exit 1
+            done
+          done
 
   # `cfg(docsrs)` is how docs.rs builds the docs: it needs nightly (`feature(doc_cfg)`).
   docsrs:
@@ -53,7 +64,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
-      - run: cargo +nightly doc --all-features --no-deps --locked
+      - run: cargo +nightly doc --workspace --all-features --no-deps --locked
         env:
           RUSTDOCFLAGS: --cfg docsrs -D warnings
 
@@ -67,23 +78,45 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install nightly --profile minimal
       - run: cargo update -Zdirect-minimal-versions
-      - run: cargo check --all-features --all-targets
+      - run: cargo check --workspace --all-features --all-targets
 
-  # The published package: the files it names exist, and nothing of the development tree
+  # The `rust-version` of Cargo.toml builds: install exactly that toolchain and check everything.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          msrv=$(cargo metadata --no-deps --format-version 1 | jq -r '[.packages[].rust_version] | unique | .[0] // "1.100"')
+          echo "RUSTUP_TOOLCHAIN=$msrv" >> "$GITHUB_ENV"
+          rustup toolchain install "$msrv" --profile minimal
+      - run: cargo check --workspace --all-features --all-targets --locked
+
+  # What each published crate holds: the files it names exist, and nothing of the development tree
   # (tests, benches, workflows, the CI configuration) goes with it.
   package:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
+      # crates.io takes at most five keywords of at most 20 characters each.
       - run: |
-          files=$(cargo package --list --locked)
-          for required in Cargo.toml README.md LICENSE-MIT LICENSE-APACHE src/lib.rs; do
-            echo "$files" | grep -qx "$required" || { echo "missing from the package: $required"; exit 1; }
+          bad=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select((.keywords | length > 5) or (.keywords | any(length > 20))) | .name')
+          test -z "$bad" || { echo "too many or too long keywords: $bad"; exit 1; }
+      - run: |
+          for crate in $(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[].name'); do
+            files=$(cargo package -p "$crate" --list --locked)
+            for required in Cargo.toml README.md LICENSE-MIT LICENSE-APACHE src/lib.rs; do
+              echo "$files" | grep -qx "$required" || { echo "missing from the $crate package: $required"; exit 1; }
+            done
+            if echo "$files" | grep -E '^(crates|fuzz|tests|benches|ci|\.github)/|^(deny\.toml|release-plz\.toml|rust-toolchain\.toml)$'; then
+              echo "development files in the $crate package"; exit 1
+            fi
           done
-          if echo "$files" | grep -E '^(fuzz|tests|benches|ci|\.github)/|^(deny\.toml|release-plz\.toml|rust-toolchain\.toml)$'; then
-            echo "development files in the package"; exit 1
-          fi
+      # Builds the packaged crates the way crates.io would. The upstream crates are git
+      # dependencies until they are on crates.io, and `cargo package` resolves them there, so this
+      # step fails until they are: it is reported and does not fail the job.
+      - run: cargo package --workspace --locked
+        continue-on-error: true
 
   # Licences, advisories, bans and sources of the dependency tree, from deny.toml.
   deny:
@@ -95,4 +128,5 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny@0.20.2
-      - run: cargo deny check
+      # `--workspace`: the root is a package, and without it only its own tree is looked at.
+      - run: cargo deny --workspace check
