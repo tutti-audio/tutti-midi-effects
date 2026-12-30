@@ -9,8 +9,7 @@ use tutti_ump::{MessageType, Ump};
 use tutti_units::{Beat, BeatDuration, Frame, Losses, Seconds};
 
 use crate::input_state::{
-    self, InputId, InputState, Keys, channel, group, is_note_off, is_note_on, is_reset, is_voice,
-    note_off_for,
+    InputId, InputState, Keys, is_note_on, is_system_reset, is_voice, note_key, note_off_ending,
 };
 use crate::{ClipTimeline, MidiClipConfig};
 
@@ -180,13 +179,10 @@ type KeysDown = BTreeMap<(u8, u8, u8), KeyDown>;
 struct KeyDown {
     /// The inputs that hold it.
     inputs: Vec<InputId>,
-    on: Ump,
+    /// The Note Off that ends it, in the protocol of its Note On.
+    off: Ump,
     /// Where it was struck and which item has its Note On, for a note struck in this lap.
     struck: Option<(Frame, usize)>,
-}
-
-fn key_of(packet: Ump) -> (u8, u8, u8) {
-    (group(packet), channel(packet), input_state::index(packet))
 }
 
 impl ClipRecorder {
@@ -504,11 +500,14 @@ impl ClipRecorder {
         // Where inputs hold one key, the latest struck is the note that sounds.
         let down = self.state.notes_down();
         for &(input, on) in down.iter().rev() {
-            let key = keys.entry(key_of(on)).or_insert_with(|| {
+            let (Some(key), Some(off)) = (note_key(on), note_off_ending(on)) else {
+                continue;
+            };
+            let key = keys.entry(key).or_insert_with(|| {
                 lap.items.push(Item::new(first, on));
                 KeyDown {
                     inputs: Vec::new(),
-                    on,
+                    off,
                     struck: None,
                 }
             });
@@ -566,7 +565,7 @@ impl ClipRecorder {
                 }
             }
             // An early downbeat ends here too, for `try_next`, which gives its Note On.
-            let mut off = Item::new(last, note_off_for(down.on));
+            let mut off = Item::new(last, down.off);
             off.is_moved = early_downbeat.is_some();
             lap.items.push(off);
         }
@@ -587,7 +586,7 @@ impl ClipRecorder {
                 self.count_late(arrival);
             }
             // A System Reset ends the notes and lifts the pedals; it is not recorded.
-            MessageType::System if is_reset(packet) => {
+            MessageType::System if is_system_reset(packet) => {
                 self.reset(source, frame, packet);
                 self.count_late(arrival);
             }
@@ -598,20 +597,21 @@ impl ClipRecorder {
         }
     }
 
-    /// Takes `packet` if it is a reset: what it forgets is ended first.
-    fn reset(&mut self, source: InputId, frame: Frame, packet: Ump) {
-        if !is_reset(packet) {
-            return;
-        }
-        let of = group(packet);
+    /// Takes `packet` if it is a reset, or ends one: what it forgets is ended first. Returns
+    /// whether it did.
+    fn reset(&mut self, source: InputId, frame: Frame, packet: Ump) -> bool {
+        let is_reset = self.state.completes_reset(source, packet);
+        let Some(of) = packet.group().filter(|_| is_reset).map(|group| group.get()) else {
+            return false;
+        };
         let lifts: Vec<Ump> = self
             .state
             .pedals_down(None)
             .into_iter()
             .map(|(_, lift, _)| lift)
-            .filter(|&lift| group(lift) == of)
+            .filter(|lift| lift.group().is_some_and(|group| group.get() == of))
             .collect();
-        let _ = self.state.take(source, packet);
+        self.state.forget(of);
         // Those of every input: a receiver has one of each.
         let inputs: Vec<InputId> = self
             .recording
@@ -628,33 +628,35 @@ impl ClipRecorder {
                 self.write(frame, lift);
             }
         }
+        true
     }
 
     fn take_voice(&mut self, source: InputId, frame: Frame, packet: Ump) {
-        let key = key_of(packet);
-        if let Keys::LetGo { channel: let_go } = self.state.take(source, packet) {
+        if let Keys::LetGo { channel: let_go } = self.state.take(source, packet)
+            && let Some(of) = packet.group().map(|group| group.get())
+        {
             self.end_held(source, frame, |key| {
-                key.0 == group(packet) && let_go.is_none_or(|channel| key.1 == channel)
+                key.0 == of && let_go.is_none_or(|channel| key.1 == channel)
             });
         }
         if self.recording.is_none() {
             return;
         }
-        if is_note_off(packet) {
-            self.release_key(source, frame, key, packet);
-        } else if is_note_on(packet) {
-            self.strike(source, frame, packet);
-        } else {
-            self.write(frame, packet);
+        match note_key(packet) {
+            Some(key) if packet.is_note_off() => self.release_key(source, frame, key, packet),
+            Some(key) if is_note_on(packet) => self.strike(source, frame, key, packet),
+            _ => self.write(frame, packet),
         }
     }
 
-    fn strike(&mut self, source: InputId, frame: Frame, on: Ump) {
+    fn strike(&mut self, source: InputId, frame: Frame, key: (u8, u8, u8), on: Ump) {
         if self.kept >= Self::CAPACITY {
             self.lost = self.lost.saturating_add(1);
             return;
         }
-        let key = key_of(on);
+        let Some(off) = note_off_ending(on) else {
+            return;
+        };
         let Some(keys) = &mut self.recording else {
             return;
         };
@@ -662,7 +664,7 @@ impl ClipRecorder {
         // A key that is down is struck again: the note before ends first.
         if let Some(down) = keys.remove(&key) {
             inputs = down.inputs;
-            self.write(frame, note_off_for(down.on));
+            self.write(frame, down.off);
         }
         if !inputs.contains(&source) {
             inputs.push(source);
@@ -671,7 +673,14 @@ impl ClipRecorder {
         self.write(frame, on);
         if let Some(keys) = &mut self.recording {
             let struck = Some((frame, at));
-            keys.insert(key, KeyDown { inputs, on, struck });
+            keys.insert(
+                key,
+                KeyDown {
+                    inputs,
+                    off,
+                    struck,
+                },
+            );
         }
     }
 
@@ -703,7 +712,7 @@ impl ClipRecorder {
         let ended: Vec<_> = keys
             .iter()
             .filter(|(key, down)| is_ended(key) && down.inputs.contains(&source))
-            .map(|(&key, down)| (key, note_off_for(down.on)))
+            .map(|(&key, down)| (key, down.off))
             .collect();
         for (key, off) in ended {
             self.release_key(source, frame, key, off);
@@ -744,7 +753,13 @@ impl ClipRecorder {
         }
         let is_sysex7 = packet.message_type() == MessageType::SysEx7;
         let stream = (!is_sysex7).then_some((first >> 8) as u8);
-        let message = (source, group(packet), stream);
+        let Some(group) = packet.group().map(|group| group.get()) else {
+            return;
+        };
+        // Read here too: a General MIDI message that comes in several packets ends the notes
+        // where it ends, ahead of its packets.
+        let is_reset = is_sysex7 && self.reset(source, frame, packet);
+        let message = (source, group, stream);
         let is_whole_or_start = status <= 1;
         // MIDI-CI: a universal message whose first sub-id is 0x0D.
         let is_midi_ci = is_sysex7
@@ -757,9 +772,8 @@ impl ClipRecorder {
         match status {
             0 => {
                 // A General MIDI System On forgets what was set, and ends the notes.
-                self.reset(source, frame, packet);
                 self.write(frame, packet);
-                if self.recording.is_some() || is_reset(packet) {
+                if self.recording.is_some() || is_reset {
                     self.count_late(arrival);
                 }
             }
@@ -808,7 +822,7 @@ impl ClipRecorder {
         if self.recording.is_none() {
             return;
         }
-        if self.kept >= Self::CAPACITY && !is_note_off(packet) {
+        if self.kept >= Self::CAPACITY && !packet.is_note_off() {
             self.lost = self.lost.saturating_add(1);
             return;
         }
@@ -922,7 +936,7 @@ impl ClipRecorder {
         let reached = end.map_or(reached, |end| end.min(reached));
         let now = reached.max(recorded);
         let down = self.recording.iter().flat_map(KeysDown::values);
-        let mut ends: Vec<Ump> = down.map(|down| note_off_for(down.on)).collect();
+        let mut ends: Vec<Ump> = down.map(|down| down.off).collect();
         ends.extend(
             self.state
                 .pedals_down(None)
@@ -1032,11 +1046,7 @@ impl Item {
 
 /// Returns whether `packet` is a message about the note `key`.
 fn is_of_note(packet: Ump, key: (u8, u8, u8)) -> bool {
-    let of_a_note = matches!(
-        input_state::status(packet),
-        0x0 | 0x1 | 0x6 | 0x8..=0xA | 0xF
-    );
-    is_voice(packet) && of_a_note && key_of(packet) == key
+    note_key(packet) == Some(key)
 }
 
 fn frame_before(frame: Frame) -> Frame {
@@ -1075,12 +1085,15 @@ fn overdubbed(laps: Vec<Vec<(Beat, Ump)>>) -> Vec<(Beat, Ump)> {
             if !is_voice(packet) {
                 continue;
             }
+            let Some(key) = note_key(packet) else {
+                continue;
+            };
             if is_note_on(packet) {
-                open.insert(key_of(packet), at);
-            } else if is_note_off(packet)
-                && let Some(on) = open.remove(&key_of(packet))
+                open.insert(key, at);
+            } else if packet.is_note_off()
+                && let Some(on) = open.remove(&key)
             {
-                notes.entry(key_of(packet)).or_default().push((on, at));
+                notes.entry(key).or_default().push((on, at));
             }
         }
     }

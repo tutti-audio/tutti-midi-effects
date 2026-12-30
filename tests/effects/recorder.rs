@@ -517,7 +517,7 @@ fn system_messages_and_midi_ci_are_not_recorded() {
 #[test]
 fn a_reset_ends_the_notes() {
     let system_reset = Ump::masked([0x10FF_0000, 0, 0, 0]);
-    let general_midi_on = sysex(0, [0x7E, 0x7F, 0x09, 0x01, 0, 0]);
+    let general_midi_on = Ump::masked([0x3004_7E7F, 0x0901_0000, 0, 0]);
     for reset in [system_reset, general_midi_on] {
         let mut recorder = recorder(0.0, 2.0, &InputState::new());
         record(
@@ -900,7 +900,7 @@ fn the_config_of_something_is_what_was_recorded_so_far() {
 #[test]
 fn a_reset_lifts_the_pedals_in_the_take() {
     let system_reset = Ump::masked([0x10FF_0000, 0, 0, 0]);
-    let general_midi_on = sysex(0, [0x7E, 0x7F, 0x09, 0x01, 0, 0]);
+    let general_midi_on = Ump::masked([0x3004_7E7F, 0x0901_0000, 0, 0]);
     for reset in [system_reset, general_midi_on] {
         let mut recorder = recorder(0.0, 2.0, &InputState::new());
         record(
@@ -1091,4 +1091,35 @@ fn a_late_message_of_many_packets_is_counted_once() {
         );
         assert_eq!(recorder.losses().lost, 0);
     }
+}
+
+/// The recorder puts a message of several packets together itself, so it too sees where a
+/// General MIDI System On ends, and ends the notes and lifts the pedals there.
+#[test]
+fn a_general_midi_on_in_several_packets_ends_the_notes_and_pedals() {
+    let start = Ump::masked([0x3012_7E7F, 0, 0, 0]);
+    let end = Ump::masked([0x3032_0901, 0, 0, 0]);
+    let mut recorder = recorder(0.0, 2.0, &InputState::new());
+    let events = [
+        (100, control(64, 127)),
+        (200, on(60)),
+        (300, start),
+        (400, end),
+    ];
+    record(&mut recorder, &playing(0, 0.0), &events, 500);
+    let taken: Vec<Ump> = clip(&recorder)
+        .into_iter()
+        .map(|(_, packet)| packet)
+        .collect();
+    assert_eq!(
+        taken,
+        [
+            control(64, 127),
+            on(60),
+            Ump::masked([0x2080_3C40, 0, 0, 0]),
+            control(64, 0),
+            start,
+            end,
+        ]
+    );
 }

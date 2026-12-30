@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `InputState` and `ClipRecorder`: fixed, a General MIDI System On or Off that came in several packets was missed. A message of that kind with bytes past its end is no longer read as one, as the receiver of a clip does not read it.
+- `InputState`: fixed, `release_all` forgot what the input had set for single notes (per-note controllers and pitch bend, poly pressure), which the instrument keeps. A Per-Note Management reset now forgets the note's values from every input.
+- `InputState`: fixed, a MIDI 2.0 Control Change 96 or 97 was added up as a Data Increment or Decrement, which a receiver does not take it for.
 - `ClipRecorder::try_next`: fixed, a key struck just before a wrap and not let go, which the next lap begins with, was given a Note On with no Note Off. The clip and the takes are as before.
 - `ClipRecorder::losses` counts as late a message given after `advance` had passed its frame, which is recorded on a later frame than it was played on.
 - `ClipPlayer`: fixed, a stop whose Note Offs could not be sent yet, behind a System Exclusive message part way sent, left the notes sounding if the song then played outside the clip.
