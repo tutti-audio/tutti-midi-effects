@@ -1,15 +1,15 @@
 //! [`InputState`]: what the inputs of a player have set and hold down.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use tutti_midi1::U7;
 use tutti_midi1::channel_voice as midi1;
 use tutti_midi1::control_change::ControllerNumber;
 use tutti_midi1::system::{self, RealTime};
-use tutti_ump::midi2::{ChannelVoice, ControlValue};
+use tutti_ump::midi2::{ChannelVoice, ControlValue, PerNoteManagement};
 use tutti_ump::reserved::MaybeReserved;
-use tutti_ump::{Address, Message, MessageType, Ump};
+use tutti_ump::{Address, Group, Message, MessageType, Ump};
 use tutti_units::Losses;
 use tutti_universal_sysex::universal::{self, NonRealTime, Packet, Universal};
 
@@ -49,14 +49,18 @@ pub struct InputId(pub u32);
 /// audio thread.
 ///
 /// The parameter that data entry goes to is one for each Channel, whichever input chose it, as a
-/// receiver of all of them has it.
+/// receiver of all of them has it. So are the bank and the program: where two keyboards on one
+/// Channel choose sounds in turn, the instrument plays both with the sound chosen last, and that
+/// is what is said ahead, also once the keyboard that chose it is let go. A Bank Select of one and
+/// then a Program Change of the other give that program of that bank. What is set for a single note
+/// is the note's in the same way.
 ///
 /// A System Reset and a General MIDI System On or Off forget what was set in their Group, the
 /// General MIDI message also when it comes in several packets. Other System Exclusive settings, such
 /// as a tuning or the master volume, are not kept.
 ///
-/// A clone does not have a System Exclusive message that is part way through: its remaining packets
-/// mean nothing to the clone.
+/// A clone has a General MIDI System message that is part way through, so that the rest of it
+/// forgets the same there.
 ///
 /// # Examples
 ///
@@ -80,19 +84,66 @@ pub struct InputState {
     count: u64,
     lost: u64,
     /// The System Exclusive message of each input and Group that is part way through.
-    partial_messages: BTreeMap<(InputId, u8), universal::Reader>,
+    partial_messages: BTreeMap<(InputId, u8), Partial>,
+}
+
+/// The most packets of a message part way through that a copy takes along: more than a General
+/// MIDI System message, of four bytes, is split into.
+const COPIED_PACKETS: usize = 8;
+
+/// A System Exclusive message part way through: its reader, and its packets so far while they
+/// are few enough that it may be a General MIDI System message.
+#[derive(Debug)]
+struct Partial {
+    reader: universal::Reader,
+    packets: [Ump; COPIED_PACKETS],
+    len: usize,
+}
+
+impl Partial {
+    fn new(group: Group, first: Ump) -> Self {
+        Self {
+            reader: universal::Reader::for_any_device(group),
+            packets: [first; COPIED_PACKETS],
+            len: 0,
+        }
+    }
+
+    fn read_packet(&mut self, packet: Ump) -> Option<Packet<'_>> {
+        if let Some(place) = self.packets.get_mut(self.len) {
+            *place = packet;
+        }
+        self.len = self.len.saturating_add(1);
+        self.reader.read_packet(packet)
+    }
+
+    /// A reader of its own that has read the same, or `None` if the message is too long to be
+    /// one that forgets anything.
+    fn copy(&self, group: Group) -> Option<Self> {
+        let packets = self.packets.get(..self.len)?;
+        let mut copy = Self::new(group, *packets.first()?);
+        for &packet in packets {
+            let _ = copy.read_packet(packet);
+        }
+        Some(copy)
+    }
 }
 
 impl Clone for InputState {
-    /// Copies what is set. A [`Reader`](universal::Reader) cannot be copied, so a message that
-    /// is part way through is not in the copy.
+    /// Copies what is set, and a General MIDI System message that is part way through.
     fn clone(&self) -> Self {
         Self {
             set: self.set.clone(),
             selections: self.selections.clone(),
             count: self.count,
             lost: self.lost,
-            partial_messages: BTreeMap::new(),
+            partial_messages: self
+                .partial_messages
+                .iter()
+                .filter_map(|(&(source, group), partial)| {
+                    Some(((source, group), partial.copy(Group::new(group)?)?))
+                })
+                .collect(),
         }
     }
 }
@@ -104,6 +155,28 @@ struct Key {
     group: u8,
     channel: u8,
     subject: Subject,
+}
+
+impl Key {
+    /// The key of `subject`, set by `source`. A Channel has one bank and one program, and each
+    /// of its notes one value of each kind, whichever input sets them, so theirs do not tell the
+    /// inputs apart.
+    fn new(source: InputId, group: u8, channel: u8, subject: Subject) -> Self {
+        let is_of_the_channel = matches!(
+            subject,
+            Subject::Controller(0 | 32) | Subject::Program | Subject::PerNote { .. }
+        );
+        Self {
+            source: if is_of_the_channel {
+                InputId(0)
+            } else {
+                source
+            },
+            group,
+            channel,
+            subject,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -148,6 +221,8 @@ enum PerNoteValue {
     Assignable(u8),
     PitchBend,
     Pressure,
+    /// A Per-Note Management message that put the note's values back.
+    Reset,
 }
 
 /// The most messages of one thing: the two that select a bank, a program that takes it, and
@@ -454,16 +529,16 @@ impl InputState {
         if !is_sysex && !self.partial_messages.contains_key(&message) {
             return false;
         }
-        let reader = self
+        let partial = self
             .partial_messages
             .entry(message)
-            .or_insert_with(|| universal::Reader::for_any_device(group));
+            .or_insert_with(|| Partial::new(group, packet));
         let is_general_midi = matches!(
-            reader.read_packet(packet),
+            partial.read_packet(packet),
             Some(Packet::Universal(read))
                 if matches!(read.message, Universal::NonRealTime(NonRealTime::GeneralMidi(_)))
         );
-        if !reader.is_receiving() {
+        if !partial.reader.is_receiving() {
             self.partial_messages.remove(&message);
         }
         is_general_midi
@@ -480,12 +555,7 @@ impl InputState {
             return Keys::Unchanged;
         };
         let (group, channel) = (to.group.get(), to.channel.get());
-        let key = |subject| Key {
-            source,
-            group,
-            channel,
-            subject,
-        };
+        let key = |subject| Key::new(source, group, channel, subject);
         if let Some((_, note)) = message.ended_note() {
             self.set.remove(&key(Subject::Note(note.get())));
             return Keys::Unchanged;
@@ -537,6 +607,11 @@ impl InputState {
                             || !matches!(of.subject, Subject::PerNote { note: of, .. }
                                 if of == note.get())
                     });
+                    // Said ahead for an instrument that has values of its own for the note,
+                    // and without the flag that detaches a note that sounds.
+                    let reset = PerNoteManagement::Reset.voice(note);
+                    let reset = Ump::from(Message::midi2(to, reset));
+                    self.keep_per_note(key, note.get(), PerNoteValue::Reset, reset);
                 }
                 ChannelVoice::RegisteredController { controller, value } => {
                     let number = (false, controller.bank().get(), controller.index().get());
@@ -697,12 +772,7 @@ impl InputState {
     ) -> Keys {
         let (group, channel) = (to.group.get(), to.channel.get());
         let is_midi2 = packet.message_type() == MessageType::Midi2ChannelVoice;
-        let key = |subject| Key {
-            source,
-            group,
-            channel,
-            subject,
-        };
+        let key = |subject| Key::new(source, group, channel, subject);
         let channel_key = (group, channel);
         // A MIDI 2.0 receiver ignores bank select, data entry and the selection of a parameter
         // as Control Changes: it has messages of their own for them.
@@ -795,6 +865,18 @@ impl InputState {
                     selection.halves = [[Some(msb), Some(lsb)], [None, None]];
                     selection.is_assignable = false;
                 }
+                // It puts poly pressure at 0, also that of keys that are down, which would
+                // otherwise follow their Note Ons again.
+                self.set.retain(|of, _| {
+                    let is_pressure = matches!(
+                        of.subject,
+                        Subject::PerNote {
+                            value: PerNoteValue::Pressure,
+                            ..
+                        }
+                    );
+                    (of.group, of.channel) != channel_key || !is_pressure
+                });
                 self.keep(key(Subject::Controller(controller)), &[packet]);
             }
             _ => self.keep(key(Subject::Controller(controller)), &[packet]),
@@ -957,7 +1039,8 @@ impl InputState {
     pub(crate) fn settings(&self) -> Vec<Ump> {
         // What was set for a note that is down follows its Note On (`per_note`).
         let mut set = self.in_order(|subject| !matches!(subject, Subject::Note(_)));
-        set.retain(|(key, _)| !self.is_of_a_note_down(key));
+        let down = self.keys_down();
+        set.retain(|(key, _)| !is_of_a_note_down(&down, key));
         let mut packets: Vec<Ump> = set.iter().flat_map(|(_, setting)| setting.said()).collect();
         // A program above brought the bank it took with it: the bank selected now comes after.
         let programmed = |of: &Key| {
@@ -986,23 +1069,23 @@ impl InputState {
             .collect()
     }
 
-    /// Whether `of` is something set for a single note that its input holds down.
-    fn is_of_a_note_down(&self, of: &Key) -> bool {
-        let Subject::PerNote { note, .. } = of.subject else {
-            return false;
-        };
-        self.set.contains_key(&Key {
-            subject: Subject::Note(note),
-            ..*of
+    /// The Group, Channel and number of each key that is down.
+    fn keys_down(&self) -> BTreeSet<(u8, u8, u8)> {
+        let keys = self.set.keys();
+        keys.filter_map(|key| match key.subject {
+            Subject::Note(note) => Some((key.group, key.channel, note)),
+            _ => None,
         })
+        .collect()
     }
 
     /// What was set for single notes among those that are down.
     pub(crate) fn per_note(&self) -> Vec<Ump> {
         let per_note = self.in_order(|subject| matches!(subject, Subject::PerNote { .. }));
+        let down = self.keys_down();
         per_note
             .into_iter()
-            .filter(|(key, _)| self.is_of_a_note_down(key))
+            .filter(|(key, _)| is_of_a_note_down(&down, key))
             .map(|(_, setting)| setting.last())
             .collect()
     }
@@ -1034,6 +1117,15 @@ impl InputState {
             })
             .collect()
     }
+}
+
+/// Whether `of` is something set for a single note that one of the keys `down` sounds.
+fn is_of_a_note_down(down: &BTreeSet<(u8, u8, u8)>, of: &Key) -> bool {
+    let Subject::PerNote { note, value } = of.subject else {
+        return false;
+    };
+    // A reset goes ahead of every Note On, so that it takes away no value set after it.
+    value != PerNoteValue::Reset && down.contains(&(of.group, of.channel, note))
 }
 
 /// How many more Data Increments than Decrements `setting` has, which is one of them.

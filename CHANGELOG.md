@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `InputState` and `ClipRecorder`: fixed, a value that one input set for a note another held could be said ahead before an older one, which then held.
+- `InputState` and `ClipRecorder`: fixed, with several inputs on one Channel what was said ahead could give the instrument another bank than it had, as each input had its own.
+- `InputState` and `ClipRecorder`: fixed, a clone made in the middle of a General MIDI System message did not have it.
+- `InputState` and `ClipRecorder`: fixed, a Per-Note Management reset was not said ahead, so an instrument with values of its own for the note kept them.
+- `InputState` and `ClipRecorder`: fixed, poly pressure set before a Reset All Controllers was said again for a key that was down.
 - `ClipRecorder::finish` ends the recording where it has got to: keys and pedals are let go there in the clip and in `try_next`.
 - `InputState` and `ClipRecorder`: fixed, a General MIDI System On or Off that came in several packets was missed. A message of that kind with bytes past its end is no longer read as one, as the receiver of a clip does not read it.
 - `InputState`: fixed, `release_all` forgot what the input had set for single notes (per-note controllers and pitch bend, poly pressure), which the instrument keeps. A Per-Note Management reset now forgets the note's values from every input.

@@ -140,13 +140,15 @@ fn what_is_said_ahead_brings_a_receiver_where_everything_did() {
         Modes::default(),
     ];
     let mut random = Random(0x5EED);
-    for round in 0..4000 {
+    let mut input = Random(0x1A9);
+    // Once from one keyboard, and once from two that play in turn.
+    for (round, inputs) in (0..4000).flat_map(|round| [(round, 1), (round, 2)]) {
         let packets: Vec<Ump> = (0..random.below(40) + 1)
             .flat_map(|_| messages(&mut random))
             .collect();
         let mut state = InputState::new();
         for &packet in &packets {
-            state.receive(InputId(0), packet);
+            state.receive(InputId(input.below(inputs) as u32), packet);
         }
         let said = said_ahead(&state);
         // And what a program and a value that come next make of it: the bank and the parameter
@@ -240,6 +242,56 @@ fn the_bank_selected_last_stays_selected() {
     let then = |first: &[Ump]| [first, &[program(3)]].concat();
     let modes = Modes::default();
     assert_eq!(chased(modes, &then(&said)), chased(modes, &then(&packets)));
+}
+
+/// The instrument hears the inputs as one stream, so its bank and program are its Channel's.
+#[test]
+fn two_inputs_choose_the_bank_and_program_of_one_channel() {
+    let bank = |bank: u32| Ump::masked([0x20B0_0000 | bank, 0, 0, 0]);
+    let program = |number: u32| Ump::masked([0x20C0_0000 | number << 8, 0, 0, 0]);
+    let next = [program(9)];
+    let cases: [&[(u32, Ump)]; 3] = [
+        // A bank of one input and the program of the other, then another bank.
+        &[(0, bank(1)), (1, program(2)), (0, bank(3))],
+        // Each chooses in turn, and the first again.
+        &[
+            (0, bank(1)),
+            (0, program(2)),
+            (1, bank(3)),
+            (1, program(4)),
+            (0, program(5)),
+        ],
+        &[(1, bank(1)), (1, program(2)), (0, program(4)), (1, bank(3))],
+    ];
+    let modes = Modes::default();
+    for case in cases {
+        let mut state = InputState::new();
+        for &(input, packet) in case {
+            state.receive(InputId(input), packet);
+        }
+        state.release_all(InputId(1));
+        let said = said_ahead(&state);
+        let stream: Vec<Ump> = case.iter().map(|&(_, packet)| packet).collect();
+        for then in [&[][..], &next] {
+            assert_eq!(
+                chased(modes, &[&said[..], then].concat()),
+                chased(modes, &[&stream[..], then].concat()),
+                "{case:08X?} said as {said:08X?}"
+            );
+        }
+    }
+}
+
+/// A note has one value of each kind, so the later one holds whichever input set it.
+#[test]
+fn a_value_of_a_note_is_the_notes_whichever_input_set_it() {
+    let strike = Ump::masked([0x4090_3C00, 0x8000_0000, 0, 0]);
+    let bend = |value: u32| Ump::masked([0x4060_3C00, value, 0, 0]);
+    let mut state = InputState::new();
+    state.receive(InputId(0), strike);
+    state.receive(InputId(0), bend(0xA000_0000));
+    state.receive(InputId(1), bend(0x2000_0000));
+    assert_eq!(said_ahead(&state), [strike, bend(0x2000_0000)]);
 }
 
 /// Data increments and relative controllers have one place for each parameter, and no number of
@@ -446,7 +498,7 @@ fn general_midi_on_in_several_packets_forgets_what_was_set() {
     }
 }
 
-/// A packet of another input does not end a message, and a clone does not have it.
+/// A packet of another input does not end a message, and a clone has it as far as it got.
 #[test]
 fn a_message_part_way_through_belongs_to_its_input() {
     let [start, end] = general_midi_on_in_two(2);
@@ -458,7 +510,7 @@ fn a_message_part_way_through_belongs_to_its_input() {
     state.receive(InputId(0), end);
     assert_eq!(said_ahead(&state), []);
     copy.receive(InputId(0), end);
-    assert_eq!(said_ahead(&copy), [control(7, 1)]);
+    assert_eq!(said_ahead(&copy), []);
 }
 
 /// The instrument keeps what was set for a single note, so an input that is unplugged leaves it
@@ -480,4 +532,27 @@ fn a_value_of_a_note_stays_when_its_input_is_let_go() {
     state.receive(InputId(1), Ump::masked([0x40F0_3C01, 0, 0, 0]));
     let said = said_ahead(&state);
     assert!(!said.contains(&bend), "{said:08X?}");
+}
+
+/// An instrument may have values of its own for a note, which the reset takes away.
+#[test]
+fn a_per_note_management_reset_is_said_ahead() {
+    let reset = Ump::masked([0x40F0_3C01, 0, 0, 0]);
+    let detach_and_reset = Ump::masked([0x40F0_3C03, 0, 0, 0]);
+    let bend = Ump::masked([0x4060_3C00, 0xA000_0000, 0, 0]);
+    assert_eq!(said_after(&[reset]), [reset]);
+    assert_eq!(said_after(&[detach_and_reset]), [reset]);
+    assert_eq!(said_after(&[bend, reset]), [reset]);
+    assert_eq!(said_after(&[reset, bend]), [reset, bend]);
+}
+
+/// Reset All Controllers puts poly pressure at 0 (RP-015), so none follows a key that is down.
+#[test]
+fn poly_pressure_from_before_a_reset_all_controllers_is_not_said_again() {
+    let strike = Ump::masked([0x2090_3C64, 0, 0, 0]);
+    let pressure = Ump::masked([0x20A0_3C50, 0, 0, 0]);
+    let said = said_after(&[strike, pressure, control(121, 0)]);
+    assert!(!said.contains(&pressure), "{said:08X?}");
+    let said = said_after(&[strike, control(121, 0), pressure]);
+    assert!(said.contains(&pressure), "{said:08X?}");
 }
