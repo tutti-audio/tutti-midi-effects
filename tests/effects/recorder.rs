@@ -1244,3 +1244,24 @@ fn a_general_midi_on_in_several_packets_ends_the_notes_and_pedals() {
         ]
     );
 }
+
+/// A copy made in the middle of a General MIDI System On ends it as the original does.
+#[test]
+fn a_clone_has_the_system_message_that_is_part_way_through() {
+    let volume = Ump::masked([0x20B0_0701, 0, 0, 0]);
+    let start = Ump::masked([0x3012_7E7F, 0, 0, 0]);
+    let end = Ump::masked([0x3032_0901, 0, 0, 0]);
+    let mut before = InputState::new();
+    before.receive(KEYBOARD, volume);
+    let transport = looping(4.0);
+    let mut original = recorder(2.0, 3.0, &before);
+    original.receive(KEYBOARD, frame(0), start);
+    original.follow(&transport, frame(0)..frame(1));
+    original.advance(frame(1));
+    let mut copy = original.clone();
+    for recorder in [&mut original, &mut copy] {
+        record(recorder, &transport, &[(10, end)], 3 * 24_000);
+    }
+    assert_eq!(clip(&copy), clip(&original));
+    assert!(!clip(&original).iter().any(|&(_, packet)| packet == volume));
+}

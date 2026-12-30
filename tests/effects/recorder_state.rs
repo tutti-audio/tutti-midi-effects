@@ -446,7 +446,7 @@ fn general_midi_on_in_several_packets_forgets_what_was_set() {
     }
 }
 
-/// A packet of another input does not end a message, and a clone does not have it.
+/// A packet of another input does not end a message, and a clone has it as far as it got.
 #[test]
 fn a_message_part_way_through_belongs_to_its_input() {
     let [start, end] = general_midi_on_in_two(2);
@@ -458,7 +458,7 @@ fn a_message_part_way_through_belongs_to_its_input() {
     state.receive(InputId(0), end);
     assert_eq!(said_ahead(&state), []);
     copy.receive(InputId(0), end);
-    assert_eq!(said_ahead(&copy), [control(7, 1)]);
+    assert_eq!(said_ahead(&copy), []);
 }
 
 /// The instrument keeps what was set for a single note, so an input that is unplugged leaves it

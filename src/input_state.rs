@@ -9,7 +9,7 @@ use tutti_midi1::control_change::ControllerNumber;
 use tutti_midi1::system::{self, RealTime};
 use tutti_ump::midi2::{ChannelVoice, ControlValue, PerNoteManagement};
 use tutti_ump::reserved::MaybeReserved;
-use tutti_ump::{Address, Message, MessageType, Ump};
+use tutti_ump::{Address, Group, Message, MessageType, Ump};
 use tutti_units::Losses;
 use tutti_universal_sysex::universal::{self, NonRealTime, Packet, Universal};
 
@@ -55,8 +55,8 @@ pub struct InputId(pub u32);
 /// General MIDI message also when it comes in several packets. Other System Exclusive settings, such
 /// as a tuning or the master volume, are not kept.
 ///
-/// A clone does not have a System Exclusive message that is part way through: its remaining packets
-/// mean nothing to the clone.
+/// A clone has a General MIDI System message that is part way through, so that the rest of it
+/// forgets the same there.
 ///
 /// # Examples
 ///
@@ -80,19 +80,66 @@ pub struct InputState {
     count: u64,
     lost: u64,
     /// The System Exclusive message of each input and Group that is part way through.
-    partial_messages: BTreeMap<(InputId, u8), universal::Reader>,
+    partial_messages: BTreeMap<(InputId, u8), Partial>,
+}
+
+/// The most packets of a message part way through that a copy takes along: more than a General
+/// MIDI System message, of four bytes, is split into.
+const COPIED_PACKETS: usize = 8;
+
+/// A System Exclusive message part way through: its reader, and its packets so far while they
+/// are few enough that it may be a General MIDI System message.
+#[derive(Debug)]
+struct Partial {
+    reader: universal::Reader,
+    packets: [Ump; COPIED_PACKETS],
+    len: usize,
+}
+
+impl Partial {
+    fn new(group: Group, first: Ump) -> Self {
+        Self {
+            reader: universal::Reader::for_any_device(group),
+            packets: [first; COPIED_PACKETS],
+            len: 0,
+        }
+    }
+
+    fn read_packet(&mut self, packet: Ump) -> Option<Packet<'_>> {
+        if let Some(place) = self.packets.get_mut(self.len) {
+            *place = packet;
+        }
+        self.len = self.len.saturating_add(1);
+        self.reader.read_packet(packet)
+    }
+
+    /// A reader of its own that has read the same, or `None` if the message is too long to be
+    /// one that forgets anything.
+    fn copy(&self, group: Group) -> Option<Self> {
+        let packets = self.packets.get(..self.len)?;
+        let mut copy = Self::new(group, *packets.first()?);
+        for &packet in packets {
+            let _ = copy.read_packet(packet);
+        }
+        Some(copy)
+    }
 }
 
 impl Clone for InputState {
-    /// Copies what is set. A [`Reader`](universal::Reader) cannot be copied, so a message that
-    /// is part way through is not in the copy.
+    /// Copies what is set, and a General MIDI System message that is part way through.
     fn clone(&self) -> Self {
         Self {
             set: self.set.clone(),
             selections: self.selections.clone(),
             count: self.count,
             lost: self.lost,
-            partial_messages: BTreeMap::new(),
+            partial_messages: self
+                .partial_messages
+                .iter()
+                .filter_map(|(&(source, group), partial)| {
+                    Some(((source, group), partial.copy(Group::new(group)?)?))
+                })
+                .collect(),
         }
     }
 }
@@ -456,16 +503,16 @@ impl InputState {
         if !is_sysex && !self.partial_messages.contains_key(&message) {
             return false;
         }
-        let reader = self
+        let partial = self
             .partial_messages
             .entry(message)
-            .or_insert_with(|| universal::Reader::for_any_device(group));
+            .or_insert_with(|| Partial::new(group, packet));
         let is_general_midi = matches!(
-            reader.read_packet(packet),
+            partial.read_packet(packet),
             Some(Packet::Universal(read))
                 if matches!(read.message, Universal::NonRealTime(NonRealTime::GeneralMidi(_)))
         );
-        if !reader.is_receiving() {
+        if !partial.reader.is_receiving() {
             self.partial_messages.remove(&message);
         }
         is_general_midi
