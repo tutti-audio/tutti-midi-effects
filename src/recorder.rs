@@ -60,7 +60,9 @@ use crate::{ClipTimeline, MidiClipConfig};
 /// A recording whose song has not come to the range yet waits for it, over stops and moves.
 ///
 /// The early downbeat is a matter of time and not of beats, and not quantizing: nothing else is
-/// moved. The note was already given by `try_next` where it was struck, so the clip is what counts.
+/// moved. [`try_next`](Self::try_next) gives the note where it was struck too, since it may have
+/// done so before the wrap, and its Note Off on the lap's last beat, so that no key stays down in
+/// what is drawn from it. The clip and the takes have the note in the next lap alone.
 /// At the very end of a recording there is no next lap, and such a note stays, short.
 ///
 /// # Laps over one another
@@ -166,7 +168,8 @@ struct Lap {
 struct Item {
     beat: Beat,
     packet: Ump,
-    /// Whether it went to the next lap, as part of an early downbeat.
+    /// Whether it went to the next lap, as part of an early downbeat: the clip and the takes leave
+    /// it out, and `try_next` still gives it.
     is_moved: bool,
 }
 
@@ -556,15 +559,16 @@ impl ClipRecorder {
             let early_downbeat = down.struck.filter(|&(struck, _)| {
                 wraps && (frame.get().saturating_sub(struck.get()) as f64) < early
             });
-            match early_downbeat {
-                Some((_, at)) => {
-                    let after = lap.items.iter_mut().skip(at);
-                    for item in after.filter(|item| is_of_note(item.packet, key)) {
-                        item.is_moved = true;
-                    }
+            if let Some((_, at)) = early_downbeat {
+                let after = lap.items.iter_mut().skip(at);
+                for item in after.filter(|item| is_of_note(item.packet, key)) {
+                    item.is_moved = true;
                 }
-                None => lap.items.push(Item::new(last, note_off_for(down.on))),
             }
+            // An early downbeat ends here too, for `try_next`, which gives its Note On.
+            let mut off = Item::new(last, note_off_for(down.on));
+            off.is_moved = early_downbeat.is_some();
+            lap.items.push(off);
         }
         for (_, lift, _) in self.state.pedals_down(None) {
             lap.items.push(Item::new(last, lift));
