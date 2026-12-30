@@ -339,6 +339,127 @@ fn what_try_next_gives_ends_every_note_however_late_it_is_read() {
     }
 }
 
+fn given(recorder: &mut ClipRecorder) -> Vec<(Beat, Ump)> {
+    std::iter::from_fn(|| recorder.try_next()).collect()
+}
+
+#[test]
+fn finishing_gives_the_clip_of_that_place_and_ends_the_stream() {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut below = |limit: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % limit
+    };
+    for round in 0..600 {
+        let mut frames: Vec<u64> = (0..24)
+            .map(|_| match below(3) {
+                0 => (below(5) + 1) * 1000 - 60 + below(70),
+                _ => below(5000),
+            })
+            .collect();
+        frames.sort_unstable();
+        let events: Vec<(u64, InputId, Ump)> = frames
+            .into_iter()
+            .map(|at| {
+                let input = if below(4) == 0 { PADS } else { KEYBOARD };
+                let number = 60 + below(3) as u8;
+                let packet = match below(5) {
+                    0 => pedal(127),
+                    1 => pedal(0),
+                    2 => off(number),
+                    _ => on(number),
+                };
+                (at, input, packet)
+            })
+            .collect();
+        // Where it is finished: near a wrap or anywhere.
+        let to = match below(3) {
+            0 => (below(5) + 1) * 1000 - 2 + below(5),
+            _ => below(5000),
+        };
+        let every_lap = below(4) != 0;
+        let from = if below(3) == 0 { 1.0 } else { 0.0 };
+        let mut recorder = recorder(from, 2.0, &InputState::new());
+        if every_lap {
+            recorder = recorder.every_lap();
+        }
+        for &(at, input, packet) in &events {
+            recorder.receive(input, frame(at), packet);
+        }
+        recorder.follow(&looping(2.0), frame(0)..frame(5100));
+        let mut stream = Vec::new();
+        let mut reached = 0;
+        while reached < to {
+            reached = (reached + 1 + below(700)).min(to);
+            recorder.advance(frame(reached));
+            if below(2) == 0 {
+                stream.extend(given(&mut recorder));
+            }
+        }
+        let case = format!("round {round}, at {to}");
+        let (clip_there, takes_there) = (recorder.to_clip(), recorder.to_takes());
+        recorder.finish();
+        assert!(recorder.is_finished(), "{case}");
+        assert_eq!(
+            recorder.to_clip().0.packets(),
+            clip_there.0.packets(),
+            "{case}"
+        );
+        assert_eq!(recorder.to_clip().1, clip_there.1, "{case}");
+        assert_eq!(takes(&recorder).len(), takes_there.0.len(), "{case}");
+        for (after, before) in recorder.to_takes().0.iter().zip(&takes_there.0) {
+            assert_eq!(after.packets(), before.packets(), "{case}");
+        }
+        stream.extend(given(&mut recorder));
+        assert_every_note_ends(&stream, round);
+        let pedal_left = stream
+            .iter()
+            .rfind(|(_, packet)| packet.words()[0] >> 8 & 0xF0FF == 0xB040)
+            .map_or(0, |(_, packet)| packet.words()[0] & 0x7F);
+        assert_eq!(pedal_left, 0, "{case}: {stream:?}");
+
+        // A second time, and whatever comes later, changes nothing.
+        recorder.finish();
+        recorder.receive(KEYBOARD, frame(to), on(72));
+        recorder.advance(frame(5100));
+        assert_eq!(given(&mut recorder), [], "{case}");
+        assert_eq!(
+            recorder.to_clip().0.packets(),
+            clip_there.0.packets(),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn finishing_before_the_range_records_nothing() {
+    let mut recorder = recorder(1.0, 2.0, &InputState::new());
+    recorder.receive(KEYBOARD, frame(100), on(60));
+    recorder.follow(&looping(4.0), frame(0)..frame(2000));
+    recorder.advance(frame(200));
+    recorder.finish();
+    recorder.advance(frame(2000));
+    assert!(recorder.is_finished());
+    assert_eq!((clip(&recorder), recorder.try_next()), (vec![], None));
+}
+
+#[test]
+fn finishing_on_a_wrap_ends_the_lap_on_the_loops_end() {
+    let mut recorder = recorder(0.0, 2.0, &InputState::new()).every_lap();
+    // The key would be the next lap's early downbeat.
+    recorder.receive(KEYBOARD, frame(990), on(60));
+    recorder.follow(&looping(2.0), frame(0)..frame(1500));
+    recorder.advance(frame(1000));
+    recorder.finish();
+    assert_eq!(takes(&recorder), [vec![(1.98, on(60)), (2.0, ended(60))]]);
+    assert_eq!(
+        given(&mut recorder),
+        [(beat(1.98), on(60)), (beat(2.0), ended(60))]
+    );
+}
+
 #[test]
 fn a_key_let_go_before_the_wrap_stays_where_it_was() {
     let mut recorder = recorder(0.0, 2.0, &InputState::new()).every_lap();
