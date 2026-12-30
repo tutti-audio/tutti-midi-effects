@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `InputState` and `ClipRecorder`: fixed, with several inputs on one Channel what was said ahead could give the instrument another bank than it had, as each input had its own.
 - `InputState` and `ClipRecorder`: fixed, a clone made in the middle of a General MIDI System message did not have it.
 - `InputState` and `ClipRecorder`: fixed, a Per-Note Management reset was not said ahead, so an instrument with values of its own for the note kept them.
 - `InputState` and `ClipRecorder`: fixed, poly pressure set before a Reset All Controllers was said again for a key that was down.

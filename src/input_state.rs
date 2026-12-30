@@ -49,7 +49,10 @@ pub struct InputId(pub u32);
 /// audio thread.
 ///
 /// The parameter that data entry goes to is one for each Channel, whichever input chose it, as a
-/// receiver of all of them has it.
+/// receiver of all of them has it. So are the bank and the program: where two keyboards on one
+/// Channel choose sounds in turn, the instrument plays both with the sound chosen last, and that
+/// is what is said ahead, also once the keyboard that chose it is let go. A Bank Select of one and
+/// then a Program Change of the other give that program of that bank.
 ///
 /// A System Reset and a General MIDI System On or Off forget what was set in their Group, the
 /// General MIDI message also when it comes in several packets. Other System Exclusive settings, such
@@ -151,6 +154,24 @@ struct Key {
     group: u8,
     channel: u8,
     subject: Subject,
+}
+
+impl Key {
+    /// The key of `subject`, set by `source`. A Channel has one bank and one program whichever
+    /// input chooses them, so theirs do not tell the inputs apart.
+    fn new(source: InputId, group: u8, channel: u8, subject: Subject) -> Self {
+        let is_of_the_channel = matches!(subject, Subject::Controller(0 | 32) | Subject::Program);
+        Self {
+            source: if is_of_the_channel {
+                InputId(0)
+            } else {
+                source
+            },
+            group,
+            channel,
+            subject,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -529,12 +550,7 @@ impl InputState {
             return Keys::Unchanged;
         };
         let (group, channel) = (to.group.get(), to.channel.get());
-        let key = |subject| Key {
-            source,
-            group,
-            channel,
-            subject,
-        };
+        let key = |subject| Key::new(source, group, channel, subject);
         if let Some((_, note)) = message.ended_note() {
             self.set.remove(&key(Subject::Note(note.get())));
             return Keys::Unchanged;
@@ -751,12 +767,7 @@ impl InputState {
     ) -> Keys {
         let (group, channel) = (to.group.get(), to.channel.get());
         let is_midi2 = packet.message_type() == MessageType::Midi2ChannelVoice;
-        let key = |subject| Key {
-            source,
-            group,
-            channel,
-            subject,
-        };
+        let key = |subject| Key::new(source, group, channel, subject);
         let channel_key = (group, channel);
         // A MIDI 2.0 receiver ignores bank select, data entry and the selection of a parameter
         // as Control Changes: it has messages of their own for them.

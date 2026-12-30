@@ -242,6 +242,44 @@ fn the_bank_selected_last_stays_selected() {
     assert_eq!(chased(modes, &then(&said)), chased(modes, &then(&packets)));
 }
 
+/// The instrument hears the inputs as one stream, so its bank and program are its Channel's.
+#[test]
+fn two_inputs_choose_the_bank_and_program_of_one_channel() {
+    let bank = |bank: u32| Ump::masked([0x20B0_0000 | bank, 0, 0, 0]);
+    let program = |number: u32| Ump::masked([0x20C0_0000 | number << 8, 0, 0, 0]);
+    let next = [program(9)];
+    let cases: [&[(u32, Ump)]; 3] = [
+        // A bank of one input and the program of the other, then another bank.
+        &[(0, bank(1)), (1, program(2)), (0, bank(3))],
+        // Each chooses in turn, and the first again.
+        &[
+            (0, bank(1)),
+            (0, program(2)),
+            (1, bank(3)),
+            (1, program(4)),
+            (0, program(5)),
+        ],
+        &[(1, bank(1)), (1, program(2)), (0, program(4)), (1, bank(3))],
+    ];
+    let modes = Modes::default();
+    for case in cases {
+        let mut state = InputState::new();
+        for &(input, packet) in case {
+            state.receive(InputId(input), packet);
+        }
+        state.release_all(InputId(1));
+        let said = said_ahead(&state);
+        let stream: Vec<Ump> = case.iter().map(|&(_, packet)| packet).collect();
+        for then in [&[][..], &next] {
+            assert_eq!(
+                chased(modes, &[&said[..], then].concat()),
+                chased(modes, &[&stream[..], then].concat()),
+                "{case:08X?} said as {said:08X?}"
+            );
+        }
+    }
+}
+
 /// Data increments and relative controllers have one place for each parameter, and no number of
 /// them takes the place of a key or a pedal.
 #[test]
