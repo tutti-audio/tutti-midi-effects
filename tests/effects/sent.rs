@@ -148,16 +148,22 @@ fn a_pedal_left_down_is_lifted_after_the_note_offs_in_its_protocol() {
 }
 
 #[test]
-fn only_a_pedal_that_went_out_down_and_keeps_a_note_is_lifted() {
+fn only_a_pedal_that_went_out_down_is_lifted() {
     let mut sent = Record::new(4);
-    // Lifted again, never down, not taken by the output, and pedals that keep no note: the Soft
-    // pedal and the Legato Footswitch.
+    // Lifted again, never down, and not taken by the output.
     for packet in [control(64, 127), control(64, 63), control(66, 0)] {
         assert!(send(&mut sent, packet));
     }
     assert!(!sent.send(control(69, 127), |_| false));
-    assert!(send(&mut sent, control(67, 127)) && send(&mut sent, control(68, 127)));
     assert_eq!(ends(&sent), []);
+}
+
+#[test]
+fn a_record_lifts_the_soft_pedal_and_the_legato_footswitch_too() {
+    let mut sent = Record::new(4);
+    // They keep no note, but nobody else will lift them once the source is gone.
+    assert!(send(&mut sent, control(67, 127)) && send(&mut sent, control(68, 127)));
+    assert_eq!(ends(&sent), [control(67, 0), control(68, 0)]);
 }
 
 #[test]
