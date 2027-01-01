@@ -7,6 +7,7 @@ use core::ops::ControlFlow;
 
 use tutti_general_midi::mpe::{self, ChaseCursor};
 use tutti_general_midi::receiver::Modes;
+use tutti_midi1::MidiChannel;
 use tutti_ump::stream::Protocol;
 use tutti_ump::{Form, Group, Message, Ump};
 use tutti_universal_sysex::tuning::Capacity;
@@ -212,7 +213,9 @@ impl Chase {
     }
 
     /// Forgets what the output was sent, as something else may have sent to it since: the next
-    /// chase sends all that the clip states.
+    /// chase sends what the clip states of the channels and of the instrument, also at a start
+    /// value. It may still leave out a zone message or a System message, of which the record
+    /// keeps how many it was sent.
     pub(crate) fn reset_record(&mut self) {
         self.drop_job();
         self.loaded = None;
@@ -222,6 +225,11 @@ impl Chase {
             if self.sounding & (1 << group) != 0 {
                 told.record.reset();
                 told.reader.reset();
+            }
+            // A record that is new or reset is of an instrument at its start, which this one
+            // may not be. Forgetting makes it one of an unknown start.
+            for channel in MidiChannel::all() {
+                told.record.forget_channel(channel);
             }
         }
         self.sounding = 0;
