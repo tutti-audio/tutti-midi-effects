@@ -7,7 +7,6 @@ use core::ops::ControlFlow;
 
 use tutti_general_midi::mpe::{self, ChaseCursor};
 use tutti_general_midi::receiver::Modes;
-use tutti_midi1::MidiChannel;
 use tutti_ump::stream::Protocol;
 use tutti_ump::{Form, Group, Message, Ump};
 use tutti_universal_sysex::tuning::Capacity;
@@ -62,11 +61,61 @@ struct Loaded {
     read: usize,
 }
 
-/// What the output was sent of one Group.
-struct Told {
-    record: Box<mpe::Checkpoint>,
-    /// The System Exclusive messages of the clip on their way into the record.
-    reader: universal::Reader,
+/// What the output was sent of each Group.
+mod records {
+    use alloc::boxed::Box;
+
+    use tutti_general_midi::mpe;
+    use tutti_universal_sysex::universal;
+
+    /// What the output was sent of one Group.
+    pub(super) struct Told {
+        pub(super) record: Box<mpe::Checkpoint>,
+        /// The System Exclusive messages of the clip on their way into the record.
+        pub(super) reader: universal::Reader,
+    }
+
+    /// The record of each Group, handed out by [`of`](Self::of) only, so that none is read or
+    /// written as if its instrument were still as it was left.
+    pub(super) struct Records {
+        told: Box<[Told]>,
+        /// Bit `g`: the instrument of Group `g` may have changed since its record was last
+        /// handed out.
+        changed: u16,
+    }
+
+    impl Records {
+        pub(super) fn new(told: Box<[Told]>) -> Self {
+            Self { told, changed: 0 }
+        }
+
+        /// What Group `group` was sent. Where its instrument may have changed, the record
+        /// forgets all of it first.
+        pub(super) fn of(&mut self, group: usize) -> Option<&mut Told> {
+            let told = self.told.get_mut(group)?;
+            let bit = 1 << group;
+            if self.changed & bit != 0 {
+                self.changed &= !bit;
+                told.record.forget_instrument();
+            }
+            Some(told)
+        }
+
+        /// Says that something else may have sent to any instrument. Of every Group: it may
+        /// have sent to one this player never did.
+        pub(super) fn instruments_may_have_changed(&mut self) {
+            self.changed = u16::MAX;
+        }
+
+        /// Drops what the readers of the Groups of `groups` have of a message.
+        pub(super) fn reset_readers(&mut self, groups: u16) {
+            for (group, told) in self.told.iter_mut().enumerate() {
+                if groups & (1 << group) != 0 {
+                    told.reader.reset();
+                }
+            }
+        }
+    }
 }
 
 /// The passes of a job over its Groups.
@@ -108,7 +157,7 @@ pub(crate) struct Chase {
     /// The room for tuning programs, and the modes, that it was made with.
     made: (Capacity, Modes),
     reading: Reading,
-    told: Box<[Told]>,
+    told: Records,
     /// Bit `g`: the output was sent something of Group `g` since it was last at the start.
     sounding: u16,
     /// Bit `g`: it may have been sent a tuning program of Group `g`.
@@ -132,6 +181,8 @@ pub(crate) struct Chase {
     refused: u64,
 }
 
+use records::{Records, Told};
+
 impl Told {
     fn sent(&mut self, packet: Ump) {
         self.record.record_sent_ump(&mut self.reader, packet);
@@ -152,7 +203,7 @@ impl Chase {
         Self {
             made: (tuning, modes),
             reading: Reading::new(tuning, modes),
-            told,
+            told: Records::new(told),
             sounding: 0,
             tuned: 0,
             up_to_date: 0,
@@ -184,7 +235,7 @@ impl Chase {
         let Some(group) = packet.group().map(|group| usize::from(group.get())) else {
             return;
         };
-        if let Some(told) = self.told.get_mut(group) {
+        if let Some(told) = self.told.of(group) {
             told.sent(packet);
             self.sounding |= 1 << group;
             if !is_of_a_note(&packet) {
@@ -213,25 +264,15 @@ impl Chase {
     }
 
     /// Forgets what the output was sent, as something else may have sent to it since: the next
-    /// chase sends what the clip states of the channels and of the instrument, also at a start
-    /// value. It may still leave out a zone message or a System message, of which the record
-    /// keeps how many it was sent.
+    /// chase sends all that the clip states.
     pub(crate) fn reset_record(&mut self) {
         self.drop_job();
         self.loaded = None;
         self.up_to_date = 0;
         self.played = 0;
-        for (group, told) in self.told.iter_mut().enumerate() {
-            if self.sounding & (1 << group) != 0 {
-                told.record.reset();
-                told.reader.reset();
-            }
-            // A record that is new or reset is of an instrument at its start, which this one
-            // may not be. Forgetting makes it one of an unknown start.
-            for channel in MidiChannel::all() {
-                told.record.forget_channel(channel);
-            }
-        }
+        self.told.reset_readers(self.sounding);
+        // Each record forgets when it is next handed out, not all 16 in this call.
+        self.told.instruments_may_have_changed();
         self.sounding = 0;
     }
 
@@ -321,7 +362,7 @@ impl Chase {
             ..
         } = self;
         if let Some(part) = walk
-            && let Some(told) = told.get_mut(part.group)
+            && let Some(told) = told.of(part.group)
         {
             // A message is a few packets, so it is not paced.
             let mut budget = Budget {
@@ -414,7 +455,7 @@ impl Chase {
             if job.pass == Pass::Back {
                 self.sounding &= !(1 << group);
                 // The next chase writes all it wrote to a fresh output.
-                if let Some(told) = self.told.get_mut(group) {
+                if let Some(told) = self.told.of(group) {
                     told.record.reset();
                     told.reader.reset();
                 }
@@ -469,7 +510,7 @@ impl Chase {
             open,
             ..
         } = self;
-        let (Some(cursor), Some(told)) = (cursor(group, midi1), told.get_mut(group)) else {
+        let (Some(cursor), Some(told)) = (cursor(group, midi1), told.of(group)) else {
             return true;
         };
         let emit = emitter(pending, open, budget, send);
@@ -517,7 +558,7 @@ impl Chase {
             sounding,
             ..
         } = self;
-        let (Some(walk), Some(told)) = (walk, told.get_mut(group)) else {
+        let (Some(walk), Some(told)) = (walk, told.of(group)) else {
             return true;
         };
         *sounding |= 1 << group;

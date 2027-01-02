@@ -2,11 +2,11 @@
 //! the output since.
 
 use tutti_midi_effects::{ClipTimeline, MidiClipConfig};
-use tutti_midi1::channel_voice;
 use tutti_midi1::{U7, U14};
+use tutti_midi1::{channel_voice, system};
 use tutti_ump::midi2::{BendValue, ChannelVoice, ControlValue, RegisteredPerNoteController};
 use tutti_ump::reserved::MaybeReserved;
-use tutti_ump::{Message, Ump};
+use tutti_ump::{Group, Message, Ump, sysex7};
 use tutti_units::BeatDuration;
 
 use crate::clip_player::{at_the_start, clip, play_placed, player, seek};
@@ -93,4 +93,30 @@ fn values_at_their_start_are_sent_again_on_coming_back_in_midi2() {
 fn a_clip_that_states_nothing_sends_nothing_on_coming_back() {
     let sent = sent_on_coming_back(&stating(&[], [on(60), off(60)]));
     assert_eq!(sent, []);
+}
+
+/// A Configuration Message with no Member Channels turns off a zone another set up meanwhile.
+#[test]
+fn a_zone_the_clip_turns_off_is_turned_off_again_on_coming_back() {
+    let zone_off = [control(101, 0), control(100, 6), control(6, 0)];
+    let sent = sent_on_coming_back(&stating(&zone_off, [on(60), off(60)]));
+    assert!(
+        zone_off.iter().all(|packet| sent.contains(packet)),
+        "{sent:?}"
+    );
+}
+
+/// A System Reset is never sent itself: a GM2 System On and a GM System Off stand for it.
+#[test]
+fn a_system_reset_of_the_clip_is_stood_for_again_on_coming_back() {
+    let reset = system::Message::RealTime(system::RealTime::Reset);
+    let reset = Ump::from(Message::System(Group::MIN, reset));
+    let sent = sent_on_coming_back(&stating(&[reset], [on(60), off(60)]));
+    for mode in [0x03, 0x02] {
+        let bytes = [0x7E, 0x7F, 0x09, mode];
+        let payload = sysex7::Payload::try_from(&bytes[..]).unwrap();
+        let mut message = sysex7::Packets::from_payload(Group::MIN, payload);
+        let message = message.next().unwrap();
+        assert!(sent.contains(&message), "no {message:?} in {sent:?}");
+    }
 }

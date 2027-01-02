@@ -41,19 +41,19 @@ tutti-music = { git = "https://github.com/tutti-audio/tutti-units", rev = "24ba5
 # The lock of what a test shares.
 tutti-rt-lock = { git = "https://github.com/tutti-audio/tutti-rt", rev = "18736bd31ae2ab1968f876f7a338f944712b69c8", version = "0.1.0" }
 # The packets every effect takes and gives.
-tutti-ump = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "7c6fc5cb7471c6b4287ac26f059daa3e6f0cc3a5", version = "0.1.0", default-features = false }
+tutti-ump = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "d1d2de29123a97fcc5b6215332ddc2a8ec88b24d", version = "0.1.0", default-features = false }
 # The receivers of the keys and pedals, and of what each channel and note was told.
-tutti-midi1 = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "7c6fc5cb7471c6b4287ac26f059daa3e6f0cc3a5", version = "0.1.0", default-features = false }
-tutti-midi-receiver = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "7c6fc5cb7471c6b4287ac26f059daa3e6f0cc3a5", version = "0.1.0" }
-tutti-midi-set = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "7c6fc5cb7471c6b4287ac26f059daa3e6f0cc3a5", version = "0.1.0" }
+tutti-midi1 = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "d1d2de29123a97fcc5b6215332ddc2a8ec88b24d", version = "0.1.0", default-features = false }
+tutti-midi-receiver = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "d1d2de29123a97fcc5b6215332ddc2a8ec88b24d", version = "0.1.0" }
+tutti-midi-set = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "d1d2de29123a97fcc5b6215332ddc2a8ec88b24d", version = "0.1.0" }
 # The MIDI Clip Files a clip is read from and written to.
-tutti-midi-file = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "7c6fc5cb7471c6b4287ac26f059daa3e6f0cc3a5", version = "0.1.0" }
+tutti-midi-file = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "d1d2de29123a97fcc5b6215332ddc2a8ec88b24d", version = "0.1.0" }
 # The General MIDI 2 MPE receiver whose chase the clip player sends, and the Universal messages it reads.
-tutti-general-midi = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "7c6fc5cb7471c6b4287ac26f059daa3e6f0cc3a5", version = "0.1.0" }
-tutti-universal-sysex = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "7c6fc5cb7471c6b4287ac26f059daa3e6f0cc3a5", version = "0.1.0" }
+tutti-general-midi = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "d1d2de29123a97fcc5b6215332ddc2a8ec88b24d", version = "0.1.0" }
+tutti-universal-sysex = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "d1d2de29123a97fcc5b6215332ddc2a8ec88b24d", version = "0.1.0" }
 # MPE zones, and the MPE Profile's zone layout, which the tests of the voice allocation give it.
-tutti-mpe = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "7c6fc5cb7471c6b4287ac26f059daa3e6f0cc3a5", version = "0.1.0", default-features = false }
-tutti-midi-ci-profiles = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "7c6fc5cb7471c6b4287ac26f059daa3e6f0cc3a5", version = "0.1.0", default-features = false }
+tutti-mpe = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "d1d2de29123a97fcc5b6215332ddc2a8ec88b24d", version = "0.1.0", default-features = false }
+tutti-midi-ci-profiles = { git = "https://github.com/tutti-audio/tutti-midi-spec", rev = "d1d2de29123a97fcc5b6215332ddc2a8ec88b24d", version = "0.1.0", default-features = false }
 serde = { version = "1.0.230", default-features = false, features = ["derive", "alloc"] }
 # The `serde` features' tests.
 serde_json = "1.0.100"

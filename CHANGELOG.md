@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `ClipPlayer`: fixed, after it left its clip and came back, a zone the clip turns off was left on where another had turned it on, a zone the clip sets up was set up without putting back the channels it had left, and a System Reset of the clip was not stood for.
 - `ClipPlayer`: fixed, after it left its clip and came back, a value the clip states at its start value (a Pitch Bend at the centre, program 0, a reverb send of 40) was not sent, so what another had set there stayed.
 - `ClipPlayer`: coming back, a program the clip selects with no bank is now sent with no Bank Select, so the instrument keeps the bank it has, as when the clip is played from its start.
 - `InputState` and `ClipRecorder`: fixed, a value that one input set for a note another held could be said ahead before an older one, which then held.
